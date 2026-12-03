@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.2.1
+
+### Fixed
+
+- An Aranx article no longer gets a second EmDash entry when an import task
+  fails after it creates the entry. This happened when EmDash retried the
+  task, when the feed task and a webhook task ran for the same article, or
+  when a run that EmDash had given up on finished later. The import now
+  claims the article record before it creates the entry, and links the entry
+  with a conditional write.
+- A retry links the entry that the failed run created and does not upload
+  the featured image again.
+- A failed task logs the error message, code, and stack, with the task name
+  and the run time. EmDash logged only the error object before.
+- An article deleted in Aranx while its import was unfinished moves the
+  unlinked entry to the trash.
+
+Sites that have duplicate entries from 0.2.0 keep them. Move the extra
+entries to the trash in the EmDash admin. The article link in the activity
+list of the Aranx admin page opens the entry to keep.

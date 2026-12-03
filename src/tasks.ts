@@ -17,6 +17,14 @@ import type { AranxCategory } from './aranx-api';
  *
  * An event that arrives while the task of the same name runs is lost when
  * that task finishes. The feed task finds the change within 15 minutes.
+ *
+ * One article can have up to three pending `article` tasks: `article_<id>`
+ * from the feed and `article.updated`, and `article_<id>_draft` or
+ * `_published` from `article.published`. EmDash replaces the data of a
+ * pending task with the same name and cannot read it back, so the names stay
+ * apart: a feed import must not replace a publish request. The tasks can run
+ * one after the other or at the same time. The claim in the `articles` row
+ * (see `runArticleTask`) lets only one of them create the entry.
  */
 
 export type RequestedStatus = 'published' | 'draft';
@@ -30,6 +38,12 @@ export type Task =
           kind: 'article';
           articleId: string;
           requestedStatus: RequestedStatus | null;
+          /**
+           * The scheduler expects a link record, so the run reads the row
+           * first. Otherwise it writes the claim first. A wrong guess costs
+           * one call. Tasks from before 0.2.1 lack it.
+           */
+          linked?: boolean;
       }
     | {
           kind: 'terms';
@@ -149,7 +163,12 @@ export function parseTask(event: CronEvent): Task | null {
 
     switch (data.kind) {
         case 'article':
-            return { kind: 'article', articleId, requestedStatus };
+            return {
+                kind: 'article',
+                articleId,
+                requestedStatus,
+                ...(data.linked === true && { linked: true })
+            };
         case 'terms':
             return entryId && collection
                 ? {

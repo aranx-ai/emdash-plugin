@@ -25,6 +25,7 @@ import {
     writeCategoryTerms,
     withActivity,
     writeFeedState,
+    type ArticleClaim,
     type ArticleRecord,
     type ReportedState
 } from './store';
@@ -200,35 +201,315 @@ function sameIds(a: string[], b: string[]): boolean {
 }
 
 /**
+ * EmDash stops waiting for a sandboxed hook after 30 s and logs it as
+ * failed, but the hook keeps running until the host's cron event ends. A
+ * claim older than this belongs to a run that EmDash gave up on.
+ */
+export const CLAIM_STALE_MS = 60_000;
+/** The newest entries that the recovery search reads. Each one has its body. */
+const RECOVERY_SCAN = 10;
+/** The host stamps `createdAt` with its own clock, not the plugin clock. */
+const CLOCK_SLACK_MS = 60_000;
+
+/**
+ * The task fails on purpose: another run holds the article, or this run
+ * cleared the claim of a run that died. EmDash retries the task after 1
+ * minute with the same data, so the requested status is kept.
+ */
+export class ImportRetryError extends Error {
+    readonly code = 'IMPORT_RETRY';
+    constructor(message: string) {
+        super(message);
+        this.name = 'ImportRetryError';
+    }
+}
+
+export function isStaleClaim(claim: ArticleClaim, now = Date.now()): boolean {
+    const at = Date.parse(claim.at);
+    return !Number.isFinite(at) || now - at >= CLAIM_STALE_MS;
+}
+
+type ArticleStore = ReturnType<typeof articles>;
+
+type Slot =
+    /** This run wrote the claim. Only this run creates the entry. */
+    | { kind: 'claimed'; revision: string }
+    | { kind: 'linked'; record: ArticleRecord }
+    /** Another run wrote the claim and has not linked an entry yet. */
+    | { kind: 'claim'; claim: ArticleClaim; revision: string };
+
+/**
+ * Reads the article row, and claims it when it is empty. A run that
+ * expects a link reads first. Other runs try the claim first, because a new
+ * article needs it. 1 call, or 2 when the guess is wrong.
+ */
+async function openSlot(
+    store: ArticleStore,
+    articleId: string,
+    claim: ArticleClaim,
+    readFirst: boolean
+): Promise<Slot> {
+    if (!readFirst) {
+        const revision = await store.claim(articleId, claim);
+        if (revision !== null) return { kind: 'claimed', revision };
+    }
+    const row = await store.getVersioned(articleId);
+    if (row?.record) return { kind: 'linked', record: row.record };
+    if (row?.claim)
+        return { kind: 'claim', claim: row.claim, revision: row.revision };
+    if (readFirst || row) {
+        // No row, or a row that is neither a link nor a claim.
+        const revision = await store.claim(
+            articleId,
+            claim,
+            row?.revision ?? null
+        );
+        if (revision !== null) return { kind: 'claimed', revision };
+    }
+    throw new ImportRetryError(
+        `Another run changed the record of article ${articleId}`
+    );
+}
+
+async function readFields(
+    ctx: PluginContext,
+    collection: string
+): Promise<FieldMap> {
+    if (!ctx.schema)
+        throw new Error('The schema:read capability is not granted');
+    const schema = await ctx.schema.getCollection(collection);
+    if (!schema) throw new Error(`Collection "${collection}" does not exist`);
+    return mapFields(schema);
+}
+
+/**
+ * The entry that the claiming run created: the newest entry with the
+ * claimed title, created after the claim. 1 call.
+ */
+async function findClaimedEntry(
+    ctx: PluginContext,
+    claim: ArticleClaim,
+    fields: FieldMap
+): Promise<ContentItem | null> {
+    if (!ctx.content) return null;
+    const page = await ctx.content.list(claim.collection, {
+        limit: RECOVERY_SCAN,
+        orderBy: { createdAt: 'desc' }
+    });
+    const after = Date.parse(claim.at) - CLOCK_SLACK_MS;
+    return (
+        page.items.find(
+            (item) =>
+                item.data[fields.title] === claim.title &&
+                Date.parse(item.createdAt) >= after
+        ) ?? null
+    );
+}
+
+function ignoreNotFound(error: unknown): void {
+    if (errorCode(error) !== 'NOT_FOUND') throw error;
+}
+
+/** The article is in the Aranx trash or deleted. Worst case: 5 calls. */
+async function removeArticle(
+    ctx: PluginContext,
+    store: ArticleStore,
+    articleId: string
+): Promise<void> {
+    const writer = ctx.content;
+    const row = await store.getVersioned(articleId); // 1
+    if (!row || !writer?.delete) return;
+    if (row.record) {
+        // Move the copy to the EmDash trash.
+        await writer
+            .delete(row.record.collection, row.record.entryId)
+            .catch(ignoreNotFound); // 2
+        await store.delete(articleId); // 3
+        return;
+    }
+    if (row.claim && isStaleClaim(row.claim)) {
+        const fields = await readFields(ctx, row.claim.collection); // 2
+        const orphan = await findClaimedEntry(ctx, row.claim, fields); // 3
+        if (orphan)
+            await writer
+                .delete(row.claim.collection, orphan.id)
+                .catch(ignoreNotFound); // 4
+    }
+    // A live run that holds the claim trashes its entry when its link
+    // write fails.
+    await store.release(articleId, row.revision); // 5
+}
+
+/**
+ * A run claimed the article and ended before it wrote the link record.
+ * EmDash logged that run as failed, but it may have created the entry. Link
+ * that entry instead of creating a second one. Without one, clear the claim
+ * and fail, so the retry creates the entry. Worst case: 5 calls.
+ */
+async function recoverClaim(
+    ctx: PluginContext,
+    store: ArticleStore,
+    article: AranxArticle,
+    contentHash: string,
+    slot: Extract<Slot, { kind: 'claim' }>,
+    requestedStatus: RequestedStatus | null
+): Promise<void> {
+    const { claim, revision } = slot;
+    const fields = await readFields(ctx, claim.collection); // 1
+    const orphan = await findClaimedEntry(ctx, claim, fields); // 2
+    if (!orphan) {
+        await store.release(article.id, revision); // 3
+        throw new ImportRetryError(
+            `The run that claimed article ${article.id} at ${claim.at} created no entry. The retry creates it.`
+        );
+    }
+
+    // The entry holds the claimed version. When Aranx changed the content
+    // since, the retry writes the new version over it.
+    const current = contentHash === claim.contentHash;
+    const image = fields.image ? orphan.data[fields.image] : null;
+    const featuredImage =
+        typeof image === 'object' && image !== null && !Array.isArray(image)
+            ? (image as Record<string, unknown>)
+            : null;
+    const categoryIds = article.categories.map((category) => category.id);
+    const linked = await store.link(
+        article.id,
+        withActivity(
+            {
+                entryId: orphan.id,
+                collection: claim.collection,
+                aranxUpdatedAt: current ? article.updatedAt : claim.updatedAt,
+                categoryIds,
+                featuredUrl: featuredImage ? claim.featuredUrl : null,
+                featuredImage,
+                reported: null,
+                contentHash: claim.contentHash || null,
+                adopted: false,
+                title: claim.title,
+                activity: null,
+                activityAt: null
+            },
+            { direction: 'in', kind: 'imported', status: null, error: null }
+        ),
+        revision
+    ); // 3
+    if (!linked) {
+        throw new ImportRetryError(
+            `Another run changed the record of article ${article.id}`
+        );
+    }
+    await scheduleTask(
+        ctx,
+        categoryIds.length > 0
+            ? {
+                  kind: 'terms',
+                  articleId: article.id,
+                  entryId: orphan.id,
+                  collection: claim.collection,
+                  categories: article.categories,
+                  requestedStatus
+              }
+            : {
+                  kind: 'publish',
+                  articleId: article.id,
+                  entryId: orphan.id,
+                  collection: claim.collection,
+                  requestedStatus
+              }
+    ); // 4
+    ctx.log.warn('Linked the entry of an Aranx import that failed', {
+        articleId: article.id,
+        entryId: orphan.id,
+        claimedAt: claim.at
+    }); // 5
+    if (!current) {
+        throw new ImportRetryError(
+            `Linked entry ${orphan.id} to article ${article.id}. The retry writes the newer Aranx content.`
+        );
+    }
+}
+
+/**
+ * This run created an entry, but its claim changed before the link write:
+ * a later run took the article over. Keep the entry if that run linked it.
+ * Otherwise move it to the trash. 1 or 2 calls.
+ */
+async function dropLostEntry(
+    ctx: PluginContext,
+    store: ArticleStore,
+    articleId: string,
+    collection: string,
+    entryId: string
+): Promise<void> {
+    const row = await store.getVersioned(articleId); // 1
+    if (row?.record?.entryId === entryId) return;
+    await ctx.content?.delete?.(collection, entryId).catch(ignoreNotFound); // 2
+}
+
+/**
  * Step 1. Saves the article as an EmDash entry. New entries are drafts.
- * Worst case: 9 calls.
+ *
+ * A retry, a second task for the same article, or a run that EmDash gave up
+ * on must not create a second entry. So the run claims the `articles` row
+ * before it creates the entry (a conditional write that succeeds only when
+ * the row is absent), and replaces the claim with the link record only if
+ * the claim is unchanged. A run that finds a live claim fails and EmDash
+ * retries it. A run that finds a stale claim links the entry that the dead
+ * run created. Worst case: 9 calls, as before 0.2.1, plus 1 when `linked`
+ * guesses wrong.
  */
 export async function runArticleTask(
     ctx: PluginContext,
     articleId: string,
-    requestedStatus: RequestedStatus | null
+    requestedStatus: RequestedStatus | null,
+    linked = false
 ): Promise<void> {
     const config = await readConfig(ctx); // 1
     const article = await getArticle(ctx, apiConfig(config), articleId); // 2
     const store = articles(ctx);
-    const record = await store.get(articleId); // 3
     const writer = ctx.content;
     if (!writer?.create || !writer.update || !writer.delete) {
         throw new Error('The content:write capability is not granted');
     }
 
     if (!article) {
-        // In the Aranx trash or deleted. Move the copy to the EmDash trash.
-        if (record) {
-            await writer
-                .delete(record.collection, record.entryId)
-                .catch((error: unknown) => {
-                    if (errorCode(error) !== 'NOT_FOUND') throw error;
-                }); // 4
-            await store.delete(articleId); // 5
-        }
+        await removeArticle(ctx, store, articleId); // 3 to 7
         return;
     }
+
+    const featured = featuredImageOf(article);
+    const contentHash = await hashArticle(article);
+    const slot = await openSlot(
+        store,
+        articleId,
+        {
+            at: new Date().toISOString(),
+            collection: config.collection,
+            title: article.title,
+            updatedAt: article.updatedAt,
+            contentHash,
+            featuredUrl: featured?.url ?? null
+        },
+        linked
+    ); // 3
+    if (slot.kind === 'claim') {
+        if (!isStaleClaim(slot.claim)) {
+            throw new ImportRetryError(
+                `Another run is importing article ${articleId} since ${slot.claim.at}`
+            );
+        }
+        await recoverClaim(
+            ctx,
+            store,
+            article,
+            contentHash,
+            slot,
+            requestedStatus
+        ); // 4 to 8
+        return;
+    }
+    const record = slot.kind === 'linked' ? slot.record : null;
 
     const categoryIds = article.categories.map((category) => category.id);
     if (record && record.aranxUpdatedAt === article.updatedAt) {
@@ -245,8 +526,6 @@ export async function runArticleTask(
         return;
     }
 
-    const featured = featuredImageOf(article);
-    const contentHash = await hashArticle(article);
     if (
         record &&
         (record.contentHash === contentHash ||
@@ -291,15 +570,19 @@ export async function runArticleTask(
     }
 
     const collection = record?.collection ?? config.collection;
-    if (!ctx.schema)
-        throw new Error('The schema:read capability is not granted');
-    const schema = await ctx.schema.getCollection(collection); // 4
-    if (!schema) throw new Error(`Collection "${collection}" does not exist`);
-    const fields = mapFields(schema);
-
+    let fields: FieldMap;
     let featuredImage = record?.featuredImage ?? null;
-    if (fields.image && featured && featured.url !== record?.featuredUrl) {
-        featuredImage = await featuredImageValue(ctx, featured); // 5, 6
+    try {
+        fields = await readFields(ctx, collection); // 4
+        if (fields.image && featured && featured.url !== record?.featuredUrl) {
+            featuredImage = await featuredImageValue(ctx, featured); // 5, 6
+        }
+    } catch (error) {
+        // No entry exists yet, so the retry may create it without waiting
+        // for the claim to go stale.
+        if (slot.kind === 'claimed')
+            await store.release(articleId, slot.revision).catch(() => false);
+        throw error;
     }
 
     const imageSizes = new Map<string, ImageSize>(
@@ -336,31 +619,36 @@ export async function runArticleTask(
         entryId = (await writer.create(collection, data)).id; // 7
     }
 
-    await store.put(
-        articleId,
-        withActivity(
-            {
-                entryId,
-                collection,
-                aranxUpdatedAt: article.updatedAt,
-                categoryIds,
-                featuredUrl: featured?.url ?? null,
-                featuredImage: featured ? featuredImage : null,
-                reported: record?.reported ?? null,
-                contentHash,
-                adopted: false,
-                title: article.title,
-                activity: null,
-                activityAt: null
-            },
-            {
-                direction: 'in',
-                kind: record ? 'updated' : 'imported',
-                status: null,
-                error: null
-            }
-        )
-    ); // 8
+    const next = withActivity(
+        {
+            entryId,
+            collection,
+            aranxUpdatedAt: article.updatedAt,
+            categoryIds,
+            featuredUrl: featured?.url ?? null,
+            featuredImage: featured ? featuredImage : null,
+            reported: record?.reported ?? null,
+            contentHash,
+            adopted: false,
+            title: article.title,
+            activity: null,
+            activityAt: null
+        },
+        {
+            direction: 'in',
+            kind: record ? 'updated' : 'imported',
+            status: null,
+            error: null
+        }
+    );
+    if (slot.kind === 'claimed') {
+        if (!(await store.link(articleId, next, slot.revision))) {
+            await dropLostEntry(ctx, store, articleId, collection, entryId); // 9, 10
+            return;
+        }
+    } else {
+        await store.put(articleId, next);
+    } // 8
 
     const categoriesChanged = !sameIds(categoryIds, record?.categoryIds ?? []);
     await scheduleTask(
@@ -752,7 +1040,8 @@ export async function runFeedTask(ctx: PluginContext): Promise<FeedResult> {
         await scheduleTask(ctx, {
             kind: 'article',
             articleId: item.id,
-            requestedStatus: null
+            requestedStatus: null,
+            ...(record && { linked: true })
         }); // 5 to 7
         scheduled++;
     }
