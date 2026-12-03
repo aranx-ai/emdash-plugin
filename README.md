@@ -207,6 +207,36 @@ The plugin follows the Aranx integration contract:
   also changes `updated_at` when the plugin reports a status, and that
   change alone does not touch the entry.
 
+### One entry per article
+
+EmDash stops waiting for a sandboxed task after 30 seconds and retries it,
+but it does not stop the task. The task can still write after EmDash logs it
+as failed. One article can also have up to three `article` tasks:
+`article_<id>` from the feed and from update and delete events, and
+`article_<id>_draft` or `article_<id>_published` from a publish event. They
+keep separate names because EmDash replaces the data of a pending task with
+the same name, and a feed task must not replace a publish request.
+
+So the `article` task claims the article before it creates an entry:
+
+1. It writes a claim in the `articles` record with a conditional write that
+   succeeds only when the record is absent. Only the run that wrote the
+   claim creates the entry.
+2. After the create, it replaces the claim with the link record, again
+   with a conditional write. If the claim changed in the meantime, the run
+   keeps the entry only when the record now points to it. Otherwise it moves
+   the entry to the trash.
+3. A run that finds a claim younger than 60 seconds fails on purpose. EmDash
+   retries it after 1 minute with the same requested status.
+4. A run that finds an older claim looks for the entry of the run that
+   claimed it: the newest entry with the claimed title, created after the
+   claim. It links that entry and does not upload the featured image again.
+   Without one, it clears the claim and fails, so the retry creates the
+   entry.
+
+A task that fails logs the error name, message, code, and stack, with the
+task name and the run time.
+
 The sandbox cannot set the `X-Aranx-Webhook-Features` header. The route
 answers the signed `GET` feature check with
 `{"features": ["requested_status"]}` instead.
@@ -243,6 +273,10 @@ Aranx repository has one for the Clem Around The Corner move:
   contents. Link `rel` values are not kept.
 - An event that arrives while a task of the same name runs is lost. The
   feed finds the change within 15 minutes.
+- An `article` task that ends between the create and the link write leaves
+  an entry without a record for about 1 minute. A retry or the next task for
+  the article links it. If an editor renames that entry first, the plugin
+  cannot find it and creates a second entry.
 - Articles deleted for good in Aranx without a webhook are not found. There
   is no full scan.
 - A site with a publish policy, for example a required category, can refuse

@@ -3,7 +3,9 @@ import {
     createPluginRuntimeTestHost,
     type PluginRuntimeTestHost
 } from '@emdash-cms/plugin-test';
+import { parseArticle } from '../src/aranx-api';
 import { sign } from '../src/signature';
+import { hashArticle } from '../src/sync';
 
 const API = 'https://api.aranx.com/api/v1/public';
 const SECRET = 'arx_whsec_test';
@@ -560,6 +562,128 @@ describe('article import', () => {
             expect.objectContaining({ status: 'published' }),
             { status: 'draft', url: null }
         ]);
+    });
+});
+
+describe('one entry per article', () => {
+    /** The claim of an earlier run, as the plugin writes it before create. */
+    async function claim(current: PluginRuntimeTestHost, ageMs: number) {
+        await current.fixtures.plugin.storage('articles', ARTICLE_ID, {
+            claim: {
+                at: new Date(Date.now() - ageMs).toISOString(),
+                collection: 'posts',
+                title: 'How to start a blog',
+                updatedAt: article().updated_at,
+                contentHash: await hashArticle(parseArticle(article())),
+                featuredUrl: FEATURED
+            }
+        });
+    }
+
+    async function publishDraft(current: PluginRuntimeTestHost) {
+        await deliver(current, {
+            event: 'article.published',
+            article_id: ARTICLE_ID,
+            requested_status: 'draft'
+        });
+        await queueArticle(current);
+        await queueFeatured(current);
+        await queuePatch(current);
+    }
+
+    it('links the entry of a run that failed before it saved the link', async () => {
+        const current = await setup();
+        await claim(current, 5 * 60 * 1000);
+        const orphan = await current.fixtures.content('posts', {
+            status: 'draft',
+            data: { title: 'How to start a blog' }
+        });
+
+        await publishDraft(current);
+        await drain(current);
+
+        const entries = await current.inspect.content.list('posts');
+        expect(entries.map((entry) => entry.id)).toEqual([orphan.id]);
+        expect(
+            await current.inspect.storage.get('articles', ARTICLE_ID)
+        ).toMatchObject({ entryId: orphan.id, categoryIds: ['7'] });
+        const terms = await current.inspect.content.terms(
+            'posts',
+            orphan.id,
+            'category'
+        );
+        expect(terms.map((term) => term.slug)).toEqual(['guides']);
+        expect(
+            current.http.requests().filter((request) => request.url === FEATURED)
+        ).toHaveLength(0);
+        expect(patches(current).map((patch) => patch.body)).toEqual([
+            { status: 'draft' }
+        ]);
+    });
+
+    it('waits while another run holds the claim', async () => {
+        const current = await setup();
+        await claim(current, 0);
+
+        await publishDraft(current);
+        await drain(current);
+
+        expect(await current.inspect.content.list('posts')).toHaveLength(0);
+        expect(
+            (await current.inspect.scheduledTasks()).map((task) => task.name)
+        ).toContain(`article_${ARTICLE_ID}_draft`);
+    });
+
+    it('clears a stale claim without an entry, then creates the entry on retry', async () => {
+        const current = await setup();
+        await claim(current, 5 * 60 * 1000);
+
+        await publishDraft(current);
+        await drain(current);
+        expect(await current.inspect.content.list('posts')).toHaveLength(0);
+        expect(
+            await current.inspect.storage.get('articles', ARTICLE_ID)
+        ).toBeNull();
+
+        // EmDash retries the failed task 1 minute later.
+        await queueArticle(current);
+        current.scheduled.setTime(new Date(Date.now() + 3 * 60 * 1000));
+        await current.scheduled.run();
+        await drain(current);
+
+        const entries = await current.inspect.content.list('posts');
+        expect(entries).toHaveLength(1);
+        expect(
+            await current.inspect.storage.get('articles', ARTICLE_ID)
+        ).toMatchObject({ entryId: entries[0]!.id });
+    });
+
+    it('imports once when the webhook task and the feed task are both queued', async () => {
+        const current = await setup();
+        await publishDraft(current);
+        const params = new URLSearchParams({
+            include_deleted: 'true',
+            limit: '3',
+            updated_after: '1970-01-01T00:00:00Z'
+        });
+        await current.http.respond(
+            `${API}/articles?${params}`,
+            Response.json({
+                articles: [{ ...article(), deleted: false }],
+                pagination: { has_more: false, next_cursor: 'cursor-1' }
+            })
+        );
+        await current.transport.invokeHook('cron', {
+            name: 'feed',
+            scheduledAt: new Date().toISOString()
+        });
+        await queueArticle(current);
+        await drain(current);
+
+        expect(await current.inspect.content.list('posts')).toHaveLength(1);
+        expect(
+            current.http.requests().filter((request) => request.url === FEATURED)
+        ).toHaveLength(1);
     });
 });
 

@@ -152,6 +152,50 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
     };
 }
 
+/**
+ * Written to the `articles` row before the entry is created, so that only
+ * one run creates the entry. The link record replaces it. A claim that
+ * outlives its run means the run may have created an entry without the
+ * link. The next run looks for that entry before it creates one.
+ */
+export interface ArticleClaim {
+    /** ISO time of the claim, from the plugin clock. */
+    at: string;
+    collection: string;
+    /** The title that the entry gets. The recovery search matches it. */
+    title: string;
+    /** The Aranx version that the claiming run writes. */
+    updatedAt: string;
+    contentHash: string;
+    featuredUrl: string | null;
+}
+
+export function toArticleClaim(value: unknown): ArticleClaim | null {
+    if (!isRecord(value) || !isRecord(value.claim)) return null;
+    const claim = value.claim;
+    if (
+        typeof claim.at !== 'string' ||
+        typeof claim.collection !== 'string' ||
+        typeof claim.title !== 'string'
+    )
+        return null;
+    return {
+        at: claim.at,
+        collection: claim.collection,
+        title: claim.title,
+        updatedAt: stringOrNull(claim.updatedAt) ?? '',
+        contentHash: stringOrNull(claim.contentHash) ?? '',
+        featuredUrl: stringOrNull(claim.featuredUrl)
+    };
+}
+
+/** The row of one article with the revision that a conditional write needs. */
+export interface VersionedArticle {
+    record: ArticleRecord | null;
+    claim: ArticleClaim | null;
+    revision: string;
+}
+
 /** The record with its new activity, stamped now. */
 export function withActivity(
     record: ArticleRecord,
@@ -162,9 +206,65 @@ export function withActivity(
 
 export function articles(ctx: PluginContext) {
     const collection = ctx.storage.articles;
+    // EmDash before 0.40 has no conditional writes. There the plugin
+    // writes as versions before 0.2.1 did, without the claim.
+    const conditional =
+        typeof collection.compareAndSet === 'function' &&
+        typeof collection.getVersioned === 'function' &&
+        typeof collection.compareAndDelete === 'function';
     return {
         async get(articleId: string): Promise<ArticleRecord | null> {
             return toArticleRecord(await collection.get(articleId));
+        },
+        /** 1 call. */
+        async getVersioned(articleId: string): Promise<VersionedArticle | null> {
+            if (!conditional) {
+                const value = await collection.get(articleId);
+                const record = toArticleRecord(value);
+                return record ? { record, claim: null, revision: '' } : null;
+            }
+            const row = await collection.getVersioned(articleId);
+            if (!row) return null;
+            return {
+                record: toArticleRecord(row.value),
+                claim: toArticleClaim(row.value),
+                revision: row.revision
+            };
+        },
+        /**
+         * Writes the claim only when the row is absent (`null`) or still has
+         * `revision`. Returns the new revision, or null when another run
+         * wrote first. 1 call.
+         */
+        async claim(
+            articleId: string,
+            claim: ArticleClaim,
+            revision: string | null = null
+        ): Promise<string | null> {
+            if (!conditional) return '';
+            const result = await collection.compareAndSet(articleId, revision, {
+                claim
+            });
+            return result.applied ? result.revision : null;
+        },
+        /** Replaces the claim with the link record if no other run changed the row. 1 call. */
+        async link(
+            articleId: string,
+            record: ArticleRecord,
+            revision: string
+        ): Promise<boolean> {
+            if (!conditional) {
+                await collection.put(articleId, record);
+                return true;
+            }
+            return (await collection.compareAndSet(articleId, revision, record))
+                .applied;
+        },
+        /** Deletes the row if no other run changed it. 1 call. */
+        async release(articleId: string, revision: string): Promise<boolean> {
+            if (!conditional) return collection.delete(articleId);
+            return (await collection.compareAndDelete(articleId, revision))
+                .applied;
         },
         async getMany(
             articleIds: string[]
