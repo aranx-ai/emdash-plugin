@@ -206,6 +206,10 @@ The plugin follows the Aranx integration contract:
   images changed. It keeps a SHA-256 of these fields per article. Aranx
   also changes `updated_at` when the plugin reports a status, and that
   change alone does not touch the entry.
+- Every API call sends `User-Agent: Aranx-EmDash-Plugin/<version>`. Aranx
+  stores the version on the connection when it changes, so Aranx shows the
+  version the site runs within 15 minutes of an update. The plugin has no
+  heartbeat call.
 
 ### One entry per article
 

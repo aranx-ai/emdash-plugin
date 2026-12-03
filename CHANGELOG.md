@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2
+
+### Fixed
+
+- Aranx shows the plugin version that the site runs. Every call to the
+  Aranx API now sends `User-Agent: Aranx-EmDash-Plugin/<version>`, and Aranx
+  stores the version when it changes. Before, Aranx stored the version only
+  when the site connected or rotated its keys, so it kept showing an old
+  version after an update. The header adds no request: the feed fetch every
+  15 minutes carries it.
+
 ## 0.2.1
 
 ### Fixed
