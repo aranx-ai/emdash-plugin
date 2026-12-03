@@ -9,6 +9,16 @@ import type { ContentNode } from './portable-text';
 
 export const DEFAULT_API_BASE_URL = 'https://api.aranx.com/api/v1/public';
 
+/** Must match `version` in package.json (tests/connect.test.ts checks it). */
+export const PLUGIN_VERSION = '0.2.2';
+
+/**
+ * Aranx reads the plugin version from this header on every API call and
+ * shows it on the connection. The plugin has no heartbeat, so the 15-minute
+ * feed fetch keeps the version current at no extra subrequest.
+ */
+export const USER_AGENT = `Aranx-EmDash-Plugin/${PLUGIN_VERSION}`;
+
 export class AranxApiError extends Error {
     constructor(
         readonly status: number,
@@ -207,6 +217,7 @@ async function request(
         headers: {
             Authorization: `Bearer ${config.apiKey}`,
             Accept: 'application/json',
+            'User-Agent': USER_AGENT,
             ...(init.body ? { 'Content-Type': 'application/json' } : {})
         }
     });
