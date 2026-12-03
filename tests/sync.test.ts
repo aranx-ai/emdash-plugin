@@ -3,6 +3,7 @@ import {
     createPluginRuntimeTestHost,
     type PluginRuntimeTestHost
 } from '@emdash-cms/plugin-test';
+import pkg from '../package.json' with { type: 'json' };
 import { parseArticle } from '../src/aranx-api';
 import { sign } from '../src/signature';
 import { hashArticle } from '../src/sync';
@@ -722,6 +723,48 @@ describe('change feed', () => {
         expect(await current.inspect.kv.get('feed')).toMatchObject({
             cursor: 'cursor-1'
         });
+    });
+
+    it('names the plugin version on every Aranx API call, with no extra call', async () => {
+        const current = await setup();
+        const params = new URLSearchParams({
+            include_deleted: 'true',
+            limit: '3',
+            updated_after: '1970-01-01T00:00:00Z'
+        });
+        await current.http.respond(
+            `${API}/articles?${params}`,
+            Response.json({
+                articles: [
+                    { ...article(), deleted: false, featured_image: null }
+                ],
+                pagination: { has_more: false, next_cursor: 'cursor-1' }
+            })
+        );
+        await queueArticle(current);
+        await queueFeatured(current);
+        await queuePatch(current);
+
+        await current.transport.invokeHook('cron', {
+            name: 'feed',
+            scheduledAt: new Date().toISOString()
+        });
+        await drain(current);
+
+        const apiCalls = current.http
+            .requests()
+            .filter((request) => request.url.startsWith(API));
+        // The feed page, the article read, and the status report.
+        expect(apiCalls.map((request) => request.method)).toEqual([
+            'GET',
+            'GET',
+            'PATCH'
+        ]);
+        for (const request of apiCalls) {
+            expect(request.headers['user-agent']).toBe(
+                `Aranx-EmDash-Plugin/${pkg.version}`
+            );
+        }
     });
 
     it('skips new articles created before the conversion', async () => {
