@@ -179,13 +179,13 @@ export async function handleWebhook(
 
     if (ARTICLE_EVENTS.has(payload.event)) {
         if (!payload.articleId) return json(400, { error: 'invalid_payload' });
+        const published = payload.event === 'article.published';
         await scheduleTask(ctx, {
             kind: 'article',
             articleId: payload.articleId,
-            requestedStatus:
-                payload.event === 'article.published'
-                    ? payload.requestedStatus
-                    : null
+            requestedStatus: published ? payload.requestedStatus : null,
+            // Updates and deletes concern an article the site already has.
+            ...(!published && { linked: true })
         }); // 5 or 6
         return json(202, { received: true, queued: true });
     }

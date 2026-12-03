@@ -43,7 +43,7 @@ import { scheduleTask } from './tasks';
  * `apiBaseUrl` setting, which a site admin can edit.
  */
 
-export const PLUGIN_VERSION = '0.2.0';
+export const PLUGIN_VERSION = '0.2.1';
 export const ARANX_APPROVE_URL = 'https://app.aranx.com/auth/emdash/consent';
 export const ARANX_CONNECT_API = 'https://api.aranx.com/api/v1/auth/emdash';
 

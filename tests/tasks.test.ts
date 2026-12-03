@@ -42,7 +42,22 @@ describe('parseTask', () => {
         ).toEqual({ kind: 'article', articleId: 'article-1', requestedStatus: null });
     });
 
-    it('rejects a task without an article ID', () => {
+    it('keeps the hint that the article is already linked', () => {
+        const data = { kind: 'article', articleId: 'article-1' };
+        expect(
+            parseTask(event('article_article-1', { ...data, linked: true }))
+        ).toEqual({
+            kind: 'article',
+            articleId: 'article-1',
+            requestedStatus: null,
+            linked: true
+        });
+        expect(
+            parseTask(event('article_article-1', { ...data, linked: 'yes' }))
+        ).toEqual({ kind: 'article', articleId: 'article-1', requestedStatus: null });
+    });
+
+        it('rejects a task without an article ID', () => {
         expect(parseTask(event('article_x', { kind: 'article' }))).toBeNull();
         expect(
             parseTask(event('report_x', { kind: 'report', articleId: 42 }))

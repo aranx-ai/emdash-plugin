@@ -11,13 +11,20 @@ import {
 } from './connect';
 import { articles } from './store';
 import {
+    ImportRetryError,
     runArticleTask,
     runFeedTask,
     runPublishTask,
     runReportTask,
     runTermsTask
 } from './sync';
-import { FEED_SCHEDULE, FEED_TASK, parseTask, scheduleTask } from './tasks';
+import {
+    FEED_SCHEDULE,
+    FEED_TASK,
+    parseTask,
+    scheduleTask,
+    type Task
+} from './tasks';
 import { MAX_WEBHOOK_BODY_BYTES, handleWebhook } from './webhook';
 
 /**
@@ -45,6 +52,50 @@ async function queueReport(
         });
 }
 
+async function runTask(ctx: PluginContext, task: Task): Promise<void> {
+    switch (task.kind) {
+        case 'article':
+            return runArticleTask(
+                ctx,
+                task.articleId,
+                task.requestedStatus,
+                task.linked
+            );
+        case 'terms':
+            return runTermsTask(ctx, task);
+        case 'publish':
+            return runPublishTask(ctx, task);
+        case 'report':
+            return runReportTask(ctx, task);
+        case 'feed':
+            await runFeedTask(ctx);
+            return;
+        case 'rotate':
+            return runRotateTask(ctx, task.code);
+        case 'confirm':
+            return runConfirmTask(ctx);
+    }
+}
+
+/**
+ * EmDash logs a failed task with the error object only, which can show as a
+ * bare stack frame. 20 s is close to the 30 s after which EmDash stops
+ * waiting for the run and retries it, while the run keeps going.
+ */
+const SLOW_TASK_MS = 20_000;
+
+function describeError(error: unknown): Record<string, unknown> {
+    if (!(error instanceof Error)) return { message: String(error) };
+    const code = (error as { code?: unknown }).code;
+    return {
+        name: error.name,
+        message: error.message,
+        ...(code !== undefined && { code: String(code) }),
+        stack: error.stack ?? null,
+        ...(error.cause !== undefined && { cause: describeError(error.cause) })
+    };
+}
+
 const plugin: SandboxedPlugin = {
     hooks: {
         'plugin:activate': async (_event, ctx) => {
@@ -53,26 +104,33 @@ const plugin: SandboxedPlugin = {
         cron: async (event, ctx) => {
             const task = parseTask(event);
             if (!task) return;
-            switch (task.kind) {
-                case 'article':
-                    return runArticleTask(
-                        ctx,
-                        task.articleId,
-                        task.requestedStatus
+            const started = Date.now();
+            try {
+                await runTask(ctx, task);
+            } catch (error) {
+                const details = describeError(error);
+                const level =
+                    error instanceof ImportRetryError ? 'warn' : 'error';
+                try {
+                    ctx.log[level](
+                        `Task ${event.name} failed: ${String(details.message)}`,
+                        {
+                            task: event.name,
+                            elapsedMs: Date.now() - started,
+                            error: details
+                        }
                     );
-                case 'terms':
-                    return runTermsTask(ctx, task);
-                case 'publish':
-                    return runPublishTask(ctx, task);
-                case 'report':
-                    return runReportTask(ctx, task);
-                case 'feed':
-                    await runFeedTask(ctx);
-                    return;
-                case 'rotate':
-                    return runRotateTask(ctx, task.code);
-                case 'confirm':
-                    return runConfirmTask(ctx);
+                } catch {
+                    // The log call must not hide the task error.
+                }
+                throw error;
+            }
+            const elapsedMs = Date.now() - started;
+            if (elapsedMs >= SLOW_TASK_MS) {
+                ctx.log.warn(`Task ${event.name} took ${elapsedMs} ms`, {
+                    task: event.name,
+                    elapsedMs
+                });
             }
         },
         'content:afterPublish': (event, ctx) =>
