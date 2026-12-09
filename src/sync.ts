@@ -283,8 +283,11 @@ async function readFields(
 }
 
 /**
- * The entry that the claiming run created: the newest entry with the
- * claimed title, created after the claim. 1 call.
+ * The entry that the claiming run created: the newest draft with the
+ * claimed title, created after the claim. The search reads drafts only. A
+ * new entry is a draft, and scheduled posts can have a `createdAt` in the
+ * future: Clem Around The Corner has 156 of them, so the 10 newest entries
+ * of all statuses never held the new one (2026-12-09). 1 call.
  */
 async function findClaimedEntry(
     ctx: PluginContext,
@@ -294,6 +297,7 @@ async function findClaimedEntry(
     if (!ctx.content) return null;
     const page = await ctx.content.list(claim.collection, {
         limit: RECOVERY_SCAN,
+        where: { status: 'draft' },
         orderBy: { createdAt: 'desc' }
     });
     const after = Date.parse(claim.at) - CLOCK_SLACK_MS;
