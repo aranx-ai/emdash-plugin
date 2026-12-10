@@ -78,10 +78,14 @@ async function runTask(ctx: PluginContext, task: Task): Promise<void> {
 }
 
 /**
- * EmDash logs a failed task with the error object only, which can show as a
- * bare stack frame. 20 s is close to the 30 s after which EmDash stops
- * waiting for the run and retries it, while the run keeps going.
+ * EmDash stops waiting for a hook after its timeout, logs a
+ * `HookTimeoutError`, and retries the task, while the run keeps going. The
+ * default timeout is 5 s. An import that uploads an image and creates an
+ * entry can take longer, so the cron hook asks for 25 s. The sandbox stops
+ * any hook call after 30 s.
  */
+const CRON_TIMEOUT_MS = 25_000;
+/** A run this slow is close to CRON_TIMEOUT_MS. */
 const SLOW_TASK_MS = 20_000;
 
 function describeError(error: unknown): Record<string, unknown> {
@@ -101,36 +105,39 @@ const plugin: SandboxedPlugin = {
         'plugin:activate': async (_event, ctx) => {
             await ctx.cron?.schedule(FEED_TASK, { schedule: FEED_SCHEDULE });
         },
-        cron: async (event, ctx) => {
-            const task = parseTask(event);
-            if (!task) return;
-            const started = Date.now();
-            try {
-                await runTask(ctx, task);
-            } catch (error) {
-                const details = describeError(error);
-                const level =
-                    error instanceof ImportRetryError ? 'warn' : 'error';
+        cron: {
+            timeout: CRON_TIMEOUT_MS,
+            handler: async (event, ctx) => {
+                const task = parseTask(event);
+                if (!task) return;
+                const started = Date.now();
                 try {
-                    ctx.log[level](
-                        `Task ${event.name} failed: ${String(details.message)}`,
-                        {
-                            task: event.name,
-                            elapsedMs: Date.now() - started,
-                            error: details
-                        }
-                    );
-                } catch {
-                    // The log call must not hide the task error.
+                    await runTask(ctx, task);
+                } catch (error) {
+                    const details = describeError(error);
+                    const level =
+                        error instanceof ImportRetryError ? 'warn' : 'error';
+                    try {
+                        ctx.log[level](
+                            `Task ${event.name} failed: ${String(details.message)}`,
+                            {
+                                task: event.name,
+                                elapsedMs: Date.now() - started,
+                                error: details
+                            }
+                        );
+                    } catch {
+                        // The log call must not hide the task error.
+                    }
+                    throw error;
                 }
-                throw error;
-            }
-            const elapsedMs = Date.now() - started;
-            if (elapsedMs >= SLOW_TASK_MS) {
-                ctx.log.warn(`Task ${event.name} took ${elapsedMs} ms`, {
-                    task: event.name,
-                    elapsedMs
-                });
+                const elapsedMs = Date.now() - started;
+                if (elapsedMs >= SLOW_TASK_MS) {
+                    ctx.log.warn(`Task ${event.name} took ${elapsedMs} ms`, {
+                        task: event.name,
+                        elapsedMs
+                    });
+                }
             }
         },
         'content:afterPublish': (event, ctx) =>
