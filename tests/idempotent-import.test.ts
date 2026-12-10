@@ -584,10 +584,15 @@ describe('one entry per Aranx article', () => {
 });
 
 describe('task failure log', () => {
-    const cron = plugin.hooks?.cron as unknown as (
-        event: CronEvent,
-        ctx: PluginContext
-    ) => Promise<void>;
+    const hook = plugin.hooks?.cron as unknown as {
+        timeout: number;
+        handler: (event: CronEvent, ctx: PluginContext) => Promise<void>;
+    };
+    const cron = hook.handler;
+
+    it('gives a task 25 s, not the 5 s default (2026-12-09)', () => {
+        expect(hook.timeout).toBe(25_000);
+    });
 
     it('logs the error message and stack of a failed task', async () => {
         const world = createWorld();

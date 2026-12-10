@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.4
+
+### Fixed
+
+- Imports no longer stop halfway. EmDash waits 5 seconds for a hook by
+  default, and an import that uploads a featured image and creates the
+  entry often took longer. EmDash then logged a `HookTimeoutError` and
+  retried the task while the first run kept going. The cron hook now asks
+  for 25 seconds. On one site, 17 tasks timed out in 7 days, and two of the
+  timeouts left a duplicate entry.
+
+## 0.2.3
+
+### Fixed
+
+- A retry finds the entry that a failed run created on sites with
+  scheduled posts. The search read the newest entries by creation date, and
+  scheduled posts can have a creation date in the future, so they filled
+  the search. The search now reads drafts only.
+
 ## 0.2.2
 
 ### Fixed
