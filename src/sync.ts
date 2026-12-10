@@ -201,9 +201,10 @@ function sameIds(a: string[], b: string[]): boolean {
 }
 
 /**
- * EmDash stops waiting for a sandboxed hook after 30 s and logs it as
- * failed, but the hook keeps running until the host's cron event ends. A
- * claim older than this belongs to a run that EmDash gave up on.
+ * EmDash stops waiting for the cron hook after its timeout (25 s, see
+ * plugin.ts) and logs it as failed, but the hook keeps running until the
+ * host's cron event ends. A claim older than this belongs to a run that
+ * EmDash gave up on.
  */
 export const CLAIM_STALE_MS = 60_000;
 /** The newest entries that the recovery search reads. Each one has its body. */

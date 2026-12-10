@@ -213,8 +213,9 @@ The plugin follows the Aranx integration contract:
 
 ### One entry per article
 
-EmDash stops waiting for a sandboxed task after 30 seconds and retries it,
-but it does not stop the task. The task can still write after EmDash logs it
+EmDash stops waiting for a task after the hook timeout and retries it, but
+it does not stop the task. The default timeout is 5 seconds, which an import
+with an image can exceed, so the plugin sets 25 seconds on its cron hook. The task can still write after EmDash logs it
 as failed. One article can also have up to three `article` tasks:
 `article_<id>` from the feed and from update and delete events, and
 `article_<id>_draft` or `article_<id>_published` from a publish event. They
