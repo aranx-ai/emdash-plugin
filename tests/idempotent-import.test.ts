@@ -47,6 +47,7 @@ interface Entry {
     id: string;
     collection: string;
     data: Record<string, unknown>;
+    status: string;
     createdAt: string;
     trashed: boolean;
 }
@@ -121,7 +122,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
         id: entry.id,
         type: entry.collection,
         slug: null,
-        status: 'draft',
+        status: entry.status,
         locale: 'en',
         data: entry.data,
         createdAt: entry.createdAt,
@@ -240,6 +241,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                         id: `entry-${world.entries.length + 1}`,
                         collection,
                         data,
+                        status: 'draft',
                         createdAt: new Date().toISOString(),
                         trashed: false
                     };
@@ -266,15 +268,33 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 const entry = find(id);
                 return entry ? item(entry) : null;
             }),
+            // As EmDash 1.6 `ContentRepository.findMany`: `where.status`, then
+            // `created_at` and `id`, both descending.
             list: guard(
                 'content.list',
-                (collection: string, options: { limit?: number } = {}) => {
+                (
+                    collection: string,
+                    options: {
+                        limit?: number;
+                        where?: { status?: string };
+                        orderBy?: Record<string, 'asc' | 'desc'>;
+                    } = {}
+                ) => {
+                    if (options.orderBy && !('createdAt' in options.orderBy))
+                        throw new Error('The fake orders by createdAt only');
+                    const status = options.where?.status;
                     const items = world.entries
                         .filter(
                             (entry) =>
-                                !entry.trashed && entry.collection === collection
+                                !entry.trashed &&
+                                entry.collection === collection &&
+                                (!status || entry.status === status)
                         )
-                        .reverse()
+                        .sort(
+                            (a, b) =>
+                                b.createdAt.localeCompare(a.createdAt) ||
+                                b.id.localeCompare(a.id)
+                        )
                         .slice(0, options.limit ?? 50)
                         .map(item);
                     return { items, hasMore: false };
@@ -360,6 +380,36 @@ describe('one entry per Aranx article', () => {
             entryId: 'entry-1',
             requestedStatus: 'draft'
         });
+    });
+
+    it('finds the entry of the failed run on a site with scheduled posts created in the future (2026-12-09)', async () => {
+        const world = createWorld();
+        // clemaroundthecorner.com keeps 156 scheduled posts whose
+        // `created_at` is their publish date in 2027 or 2028. They fill the
+        // 10 newest entries by `createdAt`.
+        for (let i = 0; i < 12; i++) {
+            world.entries.push({
+                id: `scheduled-${i}`,
+                collection: 'posts',
+                data: { title: `Scheduled post ${i}` },
+                status: 'scheduled',
+                createdAt: new Date(Date.UTC(2028, 0, 1 + i)).toISOString(),
+                trashed: false
+            });
+        }
+        const before = world.entries.length;
+
+        await expect(
+            run(world, 'draft', { dieAfter: 'content.create' })
+        ).rejects.toThrow();
+        expect(world.entries).toHaveLength(before + 1);
+
+        at(2 * MINUTE);
+        await run(world, 'draft');
+
+        expect(world.entries).toHaveLength(before + 1);
+        expect(row(world)).toMatchObject({ entryId: `entry-${before + 1}` });
+        expect(world.uploads).toHaveLength(1);
     });
 
     it('keeps the feed task from creating a second entry next to a failed webhook task (2026-12-02)', async () => {
