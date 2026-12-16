@@ -10,6 +10,7 @@ import type { AranxCategory } from './aranx-api';
  *   terms    assign categories (only when they changed)
  *   publish  publish when Aranx asks or the entry is live, then report
  *
+ * `reconcile` checks a late create after another run took its claim.
  * `report` sends the entry state to Aranx after an editor changes it.
  * `feed` reads the change feed every 15 minutes. `feed_next` continues a
  * backfill on the next tick. EmDash retries a failed one-shot task 5 times
@@ -48,6 +49,17 @@ export type Task =
            * guess costs up to two calls. Tasks before 0.2.1 lack this hint.
            */
           linked?: boolean;
+      }
+    | {
+          kind: 'reconcile';
+          articleId: string;
+          creatorRevision: string;
+          collection: string;
+          entryId: string;
+          entryVersion: number | null;
+          contentHash: string;
+          requestedStatus: RequestedStatus | null;
+          requestedAt?: number;
       }
     | {
           kind: 'terms';
@@ -130,6 +142,9 @@ function taskName(task: Task): string {
             return task.requestedStatus
                 ? `article_${namePart(task.articleId)}_${task.requestedStatus}`
                 : `article_${namePart(task.articleId)}`;
+        case 'reconcile':
+            // Each lost create owns a different draft and needs its own cleanup.
+            return `reconcile_${namePart(task.creatorRevision)}`;
         case 'report':
             // A content hook would replace a pending conflict report of the
             // same name and drop its reason.
@@ -195,6 +210,24 @@ export function parseTask(event: CronEvent): Task | null {
                 requestedStatus,
                 ...(typeof data.requestedAt === 'number' && { requestedAt: data.requestedAt }),
                 ...(data.linked === true && { linked: true })
+            };
+        case 'reconcile':
+            if (
+                !entryId || !collection ||
+                typeof data.creatorRevision !== 'string' || !data.creatorRevision ||
+                typeof data.contentHash !== 'string' || !data.contentHash ||
+                (data.entryVersion !== null && data.entryVersion !== 1)
+            ) return null;
+            return {
+                kind: 'reconcile',
+                articleId,
+                entryId,
+                collection,
+                creatorRevision: data.creatorRevision,
+                contentHash: data.contentHash,
+                entryVersion: data.entryVersion,
+                requestedStatus,
+                ...(typeof data.requestedAt === 'number' && { requestedAt: data.requestedAt })
             };
         case 'terms':
             return entryId && collection

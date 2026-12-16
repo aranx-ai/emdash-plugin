@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CronEvent, PluginContext } from 'emdash/plugin';
 import plugin from '../src/plugin';
+import { sign } from '../src/signature';
+import { handleWebhook } from '../src/webhook';
 import { runArticleTask, runPublishTask, runReportTask } from '../src/sync';
 
 /**
@@ -172,8 +174,8 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 : control.kvCredentials
                 ? { apiKey: 'arx_sk_test', webhookSecret: 'arx_whsec_test' }
                 : null),
-            set: guard('kv.set', (_key: string, value: Record<string, string>) => {
-                world.categoryTerms = structuredClone(value);
+            set: guard('kv.set', (key: string, value: Record<string, string>) => {
+                if (key === 'categoryTerms') world.categoryTerms = structuredClone(value);
             })
         },
         taxonomies: {
@@ -440,6 +442,12 @@ async function tick(world: World, name: string, control: Control = {}) {
     }
 }
 
+function reconcileName(world: World) {
+    const name = [...world.scheduled.keys()].find((key) => key.startsWith('reconcile_'));
+    if (!name) throw new Error('Creator did not schedule reconciliation');
+    return name;
+}
+
 function termsName(world: World) {
     return [...world.scheduled.keys()].find((name) => name.startsWith('terms_'))!;
 }
@@ -607,28 +615,155 @@ describe('one entry per Aranx article', () => {
         expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: null });
     });
 
+    it.each(['creator', 'recovery'])(
+        'drains an empty recovery scan when %s finishes first',
+        async (first) => {
+            const world = createWorld();
+            const late = gate();
+            const calls: string[] = [];
+            const creator = run(world, 'draft', {
+                calls, pauseBefore: { call: 'content.create', ...late }
+            });
+            await late.paused;
+            at(2 * MINUTE);
+            const scan = gate();
+            world.scheduled.set('recover', {
+                kind: 'article', articleId: ARTICLE_ID, requestedStatus: 'draft'
+            });
+            const recovery = tick(world, 'recover', {
+                pauseAfter: { call: 'content.list', ...scan }
+            });
+            await scan.paused;
+            if (first === 'creator') {
+                late.open();
+                await creator;
+                await expect(tick(world, reconcileName(world)))
+                    .rejects.toMatchObject({ name: 'ImportRetryError' });
+            }
+            scan.open();
+            await expect(recovery).rejects.toMatchObject({ name: 'ImportRetryError' });
+            if (first === 'recovery') {
+                late.open();
+                await creator;
+            }
+            expect(calls.at(-1)).toBe('cron.schedule');
+            expect(calls.length).toBeLessThanOrEqual(10);
+            at(3 * MINUTE);
+            await drain(world);
+            expect(live(world)).toHaveLength(1);
+            expect(trashed(world)).toHaveLength(1);
+            expect(row(world)).toMatchObject({ entryId: live(world)[0]!.id, entryVersion: 1 });
+        }
+    );
+
     it('keeps the proof of a create that returns during recovery', async () => {
         const world = createWorld();
         const late = gate();
-        const creator = run(world, 'draft', {
+        const creator = run(world, 'published', {
             pauseAfter: { call: 'content.create', ...late }
         });
         await late.paused;
         at(2 * MINUTE);
         const scan = gate();
-        const recovery = run(world, 'draft', {
+        const recovery = run(world, null, {
             pauseAfter: { call: 'content.list', ...scan }
         });
         await scan.paused;
         late.open();
-        await expect(creator).rejects.toMatchObject({ name: 'ImportRetryError' });
+        await creator;
+        await expect(tick(world, reconcileName(world)))
+            .rejects.toMatchObject({ name: 'ImportRetryError' });
         scan.open();
-        await expect(recovery).rejects.toMatchObject({ name: 'ImportRetryError' });
-        await run(world, 'draft');
+        await recovery;
+        await drain(world);
         expect(live(world)).toHaveLength(1);
-        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 1 });
-        await nextChange(world, 2);
+        expect(live(world)[0]?.status).toBe('published');
+        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 2 });
+        await nextChange(world, 3);
     });
+
+    it.each([null, 'draft', 'published'] as const)(
+        'reconciles after a publish ran without proof and a later request was %s',
+        async (later) => {
+            const world = createWorld();
+            const late = gate();
+            const creator = run(world, 'published', {
+                pauseAfter: { call: 'content.create', ...late }
+            });
+            await late.paused;
+            at(2 * MINUTE);
+            await run(world, later);
+            await drain(world);
+            expect(live(world)[0]?.status).toBe('draft');
+            late.open();
+            await creator;
+            await drain(world);
+            expect(live(world)[0]?.status).toBe(later ?? 'published');
+            expect(row(world)?.conflict).toBe(false);
+        }
+    );
+
+    it.each(['held', 'lost restore'])(
+        'retries the creator proof across a report lock (%s)',
+        async (race) => {
+            const world = createWorld();
+            const late = gate();
+            const creator = run(world, 'draft', {
+                pauseAfter: { call: 'content.create', ...late }
+            });
+            await late.paused;
+            at(2 * MINUTE);
+            await run(world, null);
+            const hold = gate();
+            const report = () => runReportTask(makeContext(world, {
+                pauseBefore: { call: 'http.fetch', ...hold }
+            }), { kind: 'report', articleId: ARTICLE_ID, gone: false });
+            const pending = race === 'held' ? report() : null;
+            if (pending) await hold.paused;
+            late.open();
+            await creator;
+            const restore = gate();
+            const reconcile = tick(world, reconcileName(world), {
+                pauseBefore: { call: 'storage.compareAndSet', ...restore }
+            });
+            let running = pending;
+            if (!running) {
+                await restore.paused;
+                running = report();
+                await hold.paused;
+                restore.open();
+            }
+            await expect(reconcile).rejects.toMatchObject({ name: 'ImportRetryError' });
+            hold.open();
+            await running;
+            await drain(world);
+            expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 1 });
+            await nextChange(world, 2);
+        }
+    );
+
+    it.each(['hash', 'version'] as const)(
+        'leaves a recovered link alone after its %s changes',
+        async (change) => {
+            const world = createWorld();
+            const hold = gate();
+            const creator = run(world, 'draft', {
+                pauseAfter: { call: 'content.create', ...hold }
+            });
+            await hold.paused;
+            at(2 * MINUTE);
+            await run(world, null);
+            hold.open();
+            await creator;
+            const altered = change === 'hash'
+                ? { contentHash: 'changed', entryVersion: null }
+                : { entryVersion: 3 };
+            Object.assign(row(world)!, altered);
+            await tick(world, reconcileName(world));
+            expect(row(world)).toMatchObject(altered);
+            expect(live(world)).toHaveLength(1);
+        }
+    );
 
     it('lets a run that EmDash gave up on finish without a second entry (2026-12-02)', async () => {
         const world = createWorld();
@@ -690,6 +825,7 @@ describe('one entry per Aranx article', () => {
 
         late.open();
         await zombie;
+        await drain(world);
 
         expect(live(world)).toHaveLength(1);
         expect(trashed(world)).toHaveLength(0);
@@ -769,14 +905,23 @@ describe('one entry per Aranx article', () => {
         async (latest) => {
             const world = createWorld();
             world.article = article({ categories: [] });
-            for (const [name, status, requestedAt] of [
-                ['new', latest, T0 + SECOND],
-                ['old', latest === 'draft' ? 'published' : 'draft', T0]
+            for (const [status, timestamp] of [
+                [latest, T0 + SECOND],
+                [latest === 'draft' ? 'published' : 'draft', T0]
             ] as const) {
-                world.scheduled.set(name, {
-                    kind: 'article', articleId: ARTICLE_ID, requestedStatus: status, requestedAt
+                const body = new TextEncoder().encode(JSON.stringify({
+                    event: 'article.published',
+                    website_id: 'site',
+                    article_id: ARTICLE_ID,
+                    requested_status: status,
+                    timestamp: new Date(timestamp).toISOString()
+                }));
+                await handleWebhook(makeContext(world), {
+                    method: 'POST', body,
+                    headers: { 'x-webhook-signature': await sign('arx_whsec_test', body) }
                 });
             }
+            expect(world.scheduled.size).toBe(2);
             await drain(world);
             expect(live(world)[0]?.status).toBe(latest);
         }
@@ -1083,6 +1228,7 @@ describe('one entry per Aranx article', () => {
 
         hold.open();
         await zombie;
+        await drain(world);
         expect(live(world)).toHaveLength(0);
 
         at(3 * MINUTE);

@@ -247,6 +247,10 @@ type Slot =
     | ({ kind: 'linked'; singleCall: boolean } & LockedLink)
     | { kind: 'claim'; claim: ArticleClaim; revision: string };
 
+function hasLiveLock(row: VersionedArticle): boolean {
+    return !!row.lock && !isStaleClaim(row.lock, Date.now(), LOCK_STALE_MS);
+}
+
 function busy(articleId: string): ImportRetryError {
     return new ImportRetryError(`Another run holds article ${articleId}`);
 }
@@ -256,7 +260,7 @@ async function lockRow(
     articleId: string,
     row: VersionedArticle
 ): Promise<LockedLink & { guard: string }> {
-    if (row.lock && !isStaleClaim(row.lock, Date.now(), LOCK_STALE_MS)) throw busy(articleId);
+    if (hasLiveLock(row)) throw busy(articleId);
     if (!row.record) throw busy(articleId);
     const at = new Date().toISOString();
     const guard = await store.claim(articleId, row.record, row.revision);
@@ -297,6 +301,14 @@ function sameEntry(a: ArticleRecord, b: Pick<ArticleRecord, 'entryId' | 'collect
 
 function latestRequest(current?: PublishRequest, incoming?: PublishRequest) {
     return incoming && (!current || incoming.at >= current.at) ? incoming : current;
+}
+
+function pendingStatus(
+    request: PublishRequest | undefined,
+    legacy: RequestedStatus | null = null
+): RequestedStatus | null {
+    if (!request) return legacy;
+    return request.handled ? null : request.status;
 }
 
 const MISSING_ENTRY = Symbol('missing entry');
@@ -342,19 +354,23 @@ async function withReport(
     const { record } = link;
     const before = { ...record };
     await run(record);
-    if (record.activity === before.activity && record.conflict === before.conflict &&
-        record.request === before.request) return;
+    const activityChanged = record.activity !== before.activity;
+    const newConflict = !before.conflict && record.conflict;
+    const handled = record.request !== before.request;
+    if (!activityChanged && !newConflict && !handled) return;
     const latest = (await store.getVersioned(articleId))?.record;
     if (!latest || !sameEntry(latest, record)) return;
-    if (record.request !== before.request && latest.request?.at === before.request?.at &&
-        latest.request?.status === before.request?.status) latest.request = record.request;
+    const sameRequest = latest.request?.at === before.request?.at &&
+        latest.request?.status === before.request?.status;
+    const flag = newConflict && latest.entryVersion === record.entryVersion;
+    if (!activityChanged && !flag && !(handled && sameRequest)) return;
+    if (handled && sameRequest) latest.request = record.request;
+    if (flag) latest.conflict = true;
     if (record.reported !== before.reported) latest.reported = record.reported;
-    if (record.activity !== before.activity) {
+    if (activityChanged) {
         latest.activity = record.activity;
         latest.activityAt = record.activityAt;
     }
-    if (!before.conflict && record.conflict && latest.entryVersion === record.entryVersion)
-        latest.conflict = true;
     await store.link(articleId, latest, link.guard);
 }
 
@@ -486,7 +502,7 @@ async function recoverClaim(
 ): Promise<void> {
     const { claim, revision } = slot;
     const request = latestRequest(claim.request, incoming);
-    const requestedStatus = request?.status ?? null;
+    const requestedStatus = pendingStatus(request);
     const fields = await readFields(ctx, claim.collection); // 1
     const orphan = await findClaimedEntry(ctx, claim, fields); // 2
     if (!orphan) {
@@ -569,51 +585,59 @@ async function recoverClaim(
 }
 
 /**
- * This run created an entry, but its claim changed before the link write:
- * a later run took the article over. Keep the entry if that run linked it.
- * A recovering run cannot prove that the entry is its own and links it
- * without a version. This run created it, so it restores the version of
- * its create when the link still holds the same content. Otherwise move
- * the entry to the trash. 1 or 2 calls.
+ * A late creator lost its conditional link write. Retry with its original
+ * proof until recovery and any report have released the row. At most 3 calls.
  */
-async function dropLostEntry(
+export async function runReconcileTask(
     ctx: PluginContext,
-    store: ArticleStore,
-    articleId: string,
-    created: ArticleRecord,
-    creatorRevision: string
+    task: Extract<Task, { kind: 'reconcile' }>
 ): Promise<void> {
-    const row = await store.getVersioned(articleId); // 1
-    if (row?.claim?.recovery?.creatorRevision === creatorRevision) {
-        // Recovery is still searching. Only the original creator can
-        // supply the exact ID and version. Leave the queue work for retry.
-        await store.link(
-            articleId,
-            { ...created, categoryIds: [], aranxUpdatedAt: '' },
-            row.revision
-        );
+    const { articleId, collection, entryId } = task;
+    const store = articles(ctx);
+    const row = await store.getVersioned(articleId);
+    const recovery = row?.claim?.recovery;
+    if (recovery?.creatorRevision === task.creatorRevision) {
+        if (isStaleClaim(recovery)) {
+            // Restart an interrupted search before deciding whether to trash.
+            await scheduleTask(ctx, {
+                kind: 'article', articleId, requestedStatus: task.requestedStatus,
+                requestedAt: task.requestedAt
+            });
+        }
         throw busy(articleId);
     }
-    const linked = row?.record;
-    if (linked?.entryId === created.entryId) {
-        if (
-            linked.entryVersion === null &&
-            created.entryVersion !== null &&
-            linked.collection === created.collection &&
-            linked.contentHash === created.contentHash
-        ) {
-            if (row!.lock) return;
-            await store.link(
-                articleId,
-                { ...linked, entryVersion: created.entryVersion },
-                row!.revision
-            ); // 2
-        }
+    const record = row?.record;
+    if (!record || !sameEntry(record, task)) {
+        if (!ctx.content?.delete)
+            throw new Error('The content:write capability is not granted');
+        await ctx.content.delete(collection, entryId).catch(ignoreNotFound);
         return;
     }
-    await ctx.content
-        ?.delete?.(created.collection, created.entryId)
-        .catch(ignoreNotFound); // 2
+    if (
+        record.entryVersion !== null ||
+        task.entryVersion === null ||
+        record.contentHash !== task.contentHash
+    ) return;
+    if (hasLiveLock(row)) throw busy(articleId);
+
+    // A publish blocked by the missing version can now try the normal
+    // entry and schedule checks. A newer draft request still takes priority.
+    const request = record.request ?? (
+        task.requestedStatus && task.requestedAt !== undefined
+            ? { status: task.requestedStatus, at: task.requestedAt }
+            : undefined
+    );
+    if (record.conflict && request?.status === 'published') request.handled = false;
+    const requestedStatus = pendingStatus(request);
+    if (requestedStatus) {
+        await scheduleTask(ctx, {
+            kind: 'publish', articleId, collection, entryId, requestedStatus
+        });
+    }
+    const saved = await store.link(articleId, {
+        ...record, entryVersion: task.entryVersion, request, conflict: false
+    }, row.revision);
+    if (!saved) throw busy(articleId);
 }
 
 // Only explicit conversion links and recovered creates can establish a
@@ -709,7 +733,7 @@ async function skipConflict(
  * retries it. A run that finds a stale claim links the entry that the dead
  * run created. At most 10 calls: config, fetch, slot, schema, two image
  * calls, version check, write, store, schedule. A create skips the version
- * check and a lost claim uses two cleanup calls instead of scheduling.
+ * check. A lost claim queues reconciliation instead of the next step.
  * A second config or slot call leaves no room for the two image calls.
  */
 export async function runArticleTask(
@@ -780,7 +804,13 @@ export async function runArticleTask(
         slot.kind === 'claimed' &&
         !(await store.link(articleId, next.record, slot.revision))
     ) {
-        await dropLostEntry(ctx, store, articleId, next.record, slot.revision);
+        const { collection, entryId, entryVersion, request } = next.record;
+        await scheduleTask(ctx, {
+            kind: 'reconcile', articleId, creatorRevision: slot.revision,
+            collection, entryId, entryVersion, contentHash,
+            requestedStatus: pendingStatus(request),
+            requestedAt: request?.at
+        });
         return;
     }
     await scheduleTask(ctx, next.task);
@@ -802,7 +832,7 @@ async function saveArticle(
     const { contentHash, featured, uploadFits } = options;
     const record = slot.kind === 'linked' ? slot.record : null;
     const request = latestRequest(record?.request, incoming);
-    const requestedStatus = request?.status ?? null;
+    const requestedStatus = pendingStatus(request);
     const articleId = article.id;
     const writer = ctx.content;
     if (!writer?.create || !writer.update)
@@ -933,7 +963,7 @@ async function saveArticle(
                 aranxUpdatedAt: article.updatedAt,
                 contentHash
             }); // 8
-            if (request) record.request = { ...request, status: null };
+            if (request) record.request = { ...request, handled: true };
             return;
         }
         try {
@@ -1006,10 +1036,9 @@ export async function runTermsTask(
     const row = await articles(ctx).getVersioned(task.articleId); // 1
     const record = row?.record;
     if (!record || !sameEntry(record, task)) return;
-    if (row.lock && !isStaleClaim(row.lock, Date.now(), LOCK_STALE_MS))
-        throw busy(task.articleId);
+    if (hasLiveLock(row)) throw busy(task.articleId);
     if (!sameIds(record.categoryIds, task.categories.map(({ id }) => id))) return;
-    const requestedStatus = record.request ? record.request.status : task.requestedStatus;
+    const requestedStatus = pendingStatus(record.request, task.requestedStatus);
     // A pre-upgrade task needs a settings read. Give a two-term create its
     // own tick under the new name so both membership writes still fit.
     const taxonomy = task.taxonomy ?? await readTaxonomy(ctx);
@@ -1122,9 +1151,9 @@ export async function runPublishTask(
         // A feed step can replace a queued publish, or an old step can run
         // after a newer draft. Only pre-upgrade links rely on task data.
         const { request } = record;
-        const requestedStatus = request ? request.status : task.requestedStatus;
+        const requestedStatus = pendingStatus(request, task.requestedStatus);
         await publishEntry(ctx, { ...task, requestedStatus }, link);
-        if (request?.status) record.request = { ...request, status: null };
+        if (request && requestedStatus) record.request = { ...request, handled: true };
     });
 }
 

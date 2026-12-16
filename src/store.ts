@@ -32,16 +32,15 @@ export interface Activity {
 
 export interface PublishRequest {
     at: number;
-    /** Null once handled. Keep the time to reject older retries. */
-    status: RequestedStatus | null;
+    status: RequestedStatus;
+    /** Keep the choice after handling it so an older retry cannot undo it. */
+    handled?: boolean;
 }
 
 function readRequest(value: unknown): PublishRequest | undefined {
-    if (!isRecord(value) || typeof value.at !== 'number') return;
-    return {
-        at: value.at,
-        status: value.status === 'published' || value.status === 'draft' ? value.status : null
-    };
+    if (!isRecord(value) || typeof value.at !== 'number' ||
+        (value.status !== 'published' && value.status !== 'draft')) return;
+    return { at: value.at, status: value.status, handled: value.handled === true };
 }
 
 export interface ArticleRecord {

@@ -16,6 +16,7 @@ import {
     runArticleTask,
     runFeedTask,
     runPublishTask,
+    runReconcileTask,
     runReportTask,
     runTermsTask
 } from './sync';
@@ -63,6 +64,8 @@ async function runTask(ctx: PluginContext, task: Task): Promise<void> {
                 task.linked,
                 task.requestedAt
             );
+        case 'reconcile':
+            return runReconcileTask(ctx, task);
         case 'terms':
             return runTermsTask(ctx, task);
         case 'publish':

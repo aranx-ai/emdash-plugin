@@ -11,6 +11,9 @@
 - A feed import could replace a queued publish request. The plugin now
   keeps the latest explicit request through category assignment and
   publication. Older tasks cannot undo a newer draft request.
+- An import that resumes after permanent deletion now stops. A late
+  create queues a check to remove a duplicate or restore the original
+  entry version on a matching recovered link.
 
 ## 0.2.5
 

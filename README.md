@@ -182,6 +182,7 @@ chain of one-shot tasks:
 | Task      | Work                                                                   |
 | --------- | ---------------------------------------------------------------------- |
 | `article` | Fetch the article, upload the featured image, create or update the entry. |
+| `reconcile` | Check a late create against the recovered link or trash the duplicate. |
 | `terms`   | Create missing category terms and assign them. Runs only when categories change. |
 | `publish` | Publish when Aranx asks or the entry is live. Then report to Aranx.    |
 | `report`  | Report the entry state after an editor publishes, unpublishes, schedules, or deletes it. |
@@ -277,9 +278,11 @@ For a new entry, the `article` task claims the article before creating it.
    succeeds only when the record is absent. Only the run that wrote the
    claim creates the entry.
 2. After the create, it replaces the claim with the link record, again
-   with a conditional write. If the claim changed in the meantime, the run
-   keeps the entry only when the record now points to it. Otherwise it moves
-   the entry to the trash.
+   with a conditional write. If the claim changed, the creator queues a
+   `reconcile` task with the entry ID and version it received from EmDash.
+   The task waits for recovery to finish. It restores the version only if
+   the collection, entry ID and content hash match and the link still has
+   no version. It moves an unlinked duplicate to the trash.
 3. A run that finds a claim younger than 60 seconds fails on purpose. EmDash
    retries it after 1 minute with the same requested status.
 4. A run that finds an older claim renews it before it looks for the
