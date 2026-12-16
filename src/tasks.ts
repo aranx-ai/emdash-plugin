@@ -119,9 +119,14 @@ function taskName(task: Task): string {
             return task.requestedStatus
                 ? `article_${namePart(task.articleId)}_${task.requestedStatus}`
                 : `article_${namePart(task.articleId)}`;
+        case 'report':
+            // A content hook would replace a pending conflict report of the
+            // same name and drop its reason.
+            return task.conflict
+                ? `report_${namePart(task.articleId)}_conflict`
+                : `report_${namePart(task.articleId)}`;
         case 'terms':
         case 'publish':
-        case 'report':
             return `${task.kind}_${namePart(task.articleId)}`;
         case 'rotate':
         case 'confirm':

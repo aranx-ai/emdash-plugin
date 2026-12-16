@@ -23,6 +23,7 @@ function storedRecord(reported: Partial<ReportedState> | null): ArticleRecord {
         featuredImage: null,
         contentHash: null,
         adopted: false,
+        conflict: false,
         title: 'Article',
         activity: null,
         activityAt: null,
@@ -150,6 +151,54 @@ describe('publish task', () => {
             }
         }
     );
+
+    it('keeps a scheduled entry instead of publishing it on request', async () => {
+        const { ctx, fetch, bodies, reported } = fakeContext('published');
+        const publish = vi.spyOn(ctx.content!, 'publish');
+        vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
+            _rev: 'rev-1',
+            // Scheduling does not advance the version, so only scheduledAt
+            // shows the editor's choice.
+            item: {
+                id: 'entry-1',
+                status: 'scheduled',
+                version: 1,
+                scheduledAt: '2026-12-20T08:00:00.000Z'
+            }
+        } as never);
+
+        await runPublishTask(ctx, task);
+
+        expect(publish).not.toHaveBeenCalled();
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(bodies()[0]).toMatchObject({ publish_error: CONFLICT_ERROR });
+        expect(reported()?.publishError).toBe(CONFLICT_ERROR);
+    });
+
+    it('keeps reporting an earlier conflict on a repeat publish request', async () => {
+        const { ctx, fetch, bodies } = fakeContext('published', {
+            ...storedRecord({ publishError: CONFLICT_ERROR }),
+            conflict: true
+        });
+        const publish = vi.spyOn(ctx.content!, 'publish');
+        vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
+            _rev: 'rev-3',
+            // The editor already published their version: nothing to publish.
+            item: {
+                id: 'entry-1',
+                status: 'published',
+                version: 3,
+                liveRevisionId: 'live',
+                draftRevisionId: 'live'
+            }
+        } as never);
+
+        await runPublishTask(ctx, task);
+
+        expect(publish).not.toHaveBeenCalled();
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(bodies()[0]).toMatchObject({ publish_error: CONFLICT_ERROR });
+    });
 
     it('reports a draft with the reason when a site policy refuses the publish', async () => {
         const { ctx, fetch, warn } = fakeContext(rejected());

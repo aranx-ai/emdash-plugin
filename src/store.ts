@@ -48,6 +48,11 @@ export interface ArticleRecord {
      * the content hash and leaves the entry as it is.
      */
     adopted: boolean;
+    /**
+     * The plugin skipped an Aranx change to keep the EmDash version. Aranx
+     * keeps hearing about it until the plugin writes the entry again.
+     */
+    conflict: boolean;
     /** The Aranx title at the last import. Older records lack it. */
     title: string | null;
     activity: Activity | null;
@@ -159,6 +164,7 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
         reported: toReported(value.reported),
         contentHash: stringOrNull(value.contentHash),
         adopted: value.adopted === true,
+        conflict: value.conflict === true,
         title: stringOrNull(value.title),
         activity: toActivity(value.activity),
         activityAt: stringOrNull(value.activityAt)

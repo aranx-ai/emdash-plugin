@@ -6,10 +6,11 @@
 
 - A later Aranx import could overwrite an editor's work or publish a
   pending draft. The plugin now skips updates and publication if the
-  EmDash entry version changed or the link has no saved version. This
-  includes existing links from earlier releases. Check **Recent sync
-  activity** for skipped changes. Aranx shows the reason on the
-  article page for a skipped update and for a skipped publish it asked for.
+  EmDash entry version changed, the entry is scheduled in EmDash, or the
+  link has no saved version. This includes existing links from earlier
+  releases. Check **Recent sync activity** for skipped changes. Aranx shows
+  the reason on the article page for a skipped update and for a skipped
+  publish it asked for, until the plugin writes the entry again.
 
 ## 0.2.4
 

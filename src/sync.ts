@@ -395,6 +395,7 @@ async function recoverClaim(
                 reported: null,
                 contentHash: claim.contentHash || null,
                 adopted: false,
+                conflict: false,
                 title: claim.title,
                 activity: null,
                 activityAt: null
@@ -475,7 +476,7 @@ function matchesWrite(
 
 /** Sent as `publish_error`, so the Aranx article page says why nothing changed. */
 export const CONFLICT_ERROR =
-    'This entry was changed in EmDash after Aranx last wrote it. Aranx kept the EmDash version and did not update or publish it.';
+    'Aranx did not update or publish this entry: it may have been edited or scheduled in EmDash since Aranx last wrote it. Aranx kept the EmDash version.';
 
 type Skip =
     /**
@@ -505,24 +506,14 @@ async function skipConflict(
         expectedVersion: record.entryVersion,
         currentVersion: item.version
     });
+    const kept = { ...record, conflict: true };
     if (skip.action === 'publish' && skip.requested) {
-        await reportEntry(ctx, articleId, item, record, CONFLICT_ERROR);
+        await reportEntry(ctx, articleId, item, kept, CONFLICT_ERROR);
         return;
     }
-    await articles(ctx).put(
-        articleId,
-        withActivity(
-            skip.action === 'update'
-                ? {
-                      ...record,
-                      aranxUpdatedAt: skip.aranxUpdatedAt,
-                      contentHash: skip.contentHash
-                  }
-                : record,
-            { direction: 'in', kind: 'conflict', status: null, error: null }
-        )
-    );
     if (skip.action === 'update') {
+        // Queue first: a failed queue retries the task before the record
+        // marks this Aranx version as seen.
         await scheduleTask(ctx, {
             kind: 'report',
             articleId,
@@ -530,6 +521,19 @@ async function skipConflict(
             conflict: true
         });
     }
+    await articles(ctx).put(
+        articleId,
+        withActivity(
+            skip.action === 'update'
+                ? {
+                      ...kept,
+                      aranxUpdatedAt: skip.aranxUpdatedAt,
+                      contentHash: skip.contentHash
+                  }
+                : kept,
+            { direction: 'in', kind: 'conflict', status: null, error: null }
+        )
+    );
 }
 
 /**
@@ -750,6 +754,7 @@ export async function runArticleTask(
             reported: record?.reported ?? null,
             contentHash,
             adopted: false,
+            conflict: false,
             title: article.title,
             activity: null,
             activityAt: null
@@ -927,12 +932,21 @@ export async function runPublishTask(
     let publishError: string | null | undefined = task.requestedStatus
         ? null
         : undefined;
+    // Keep the EmDash version when an editor saved or scheduled the entry
+    // (scheduling does not advance the version), and keep telling Aranx
+    // about an earlier skip until the plugin writes the entry again.
+    const keep = () =>
+        skipConflict(ctx, task.articleId, record, item, {
+            action: 'publish',
+            requested: task.requestedStatus !== null
+        }); // 3 to 7
+    if (!shouldPublish && task.requestedStatus !== null && record.conflict) {
+        await keep();
+        return;
+    }
     if (shouldPublish) {
-        if (!matchesWrite(record, item)) {
-            await skipConflict(ctx, task.articleId, record, item, {
-                action: 'publish',
-                requested: task.requestedStatus !== null
-            }); // 3 to 7
+        if (!matchesWrite(record, item) || item.scheduledAt != null) {
+            await keep();
             return;
         }
         const publishedVersion = item.version + 1;
