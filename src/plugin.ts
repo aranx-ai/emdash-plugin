@@ -1,5 +1,6 @@
 import {
     pluginRoute,
+    type ContentStateChangeEvent,
     type PluginContext,
     type SandboxedPlugin
 } from 'emdash/plugin';
@@ -34,17 +35,13 @@ import { MAX_WEBHOOK_BODY_BYTES, handleWebhook } from './webhook';
  * the live URL back to Aranx.
  */
 
-function entryId(content: Record<string, unknown>): string | null {
-    return typeof content.id === 'string' ? content.id : null;
-}
-
 /** Queues a report when an editor changes an entry that came from Aranx. 2 calls. */
 async function queueReport(
-    ctx: PluginContext,
-    id: string | null
+    { collection, content }: ContentStateChangeEvent,
+    ctx: PluginContext
 ): Promise<void> {
-    if (!id) return;
-    const found = await articles(ctx).findByEntry(id);
+    if (typeof content.id !== 'string' || !content.id) return;
+    const found = await articles(ctx).findByEntry(collection, content.id);
     if (found)
         await scheduleTask(ctx, {
             kind: 'report',
@@ -141,19 +138,14 @@ const plugin: SandboxedPlugin = {
                 }
             }
         },
-        'content:afterPublish': (event, ctx) =>
-            queueReport(ctx, entryId(event.content)),
-        'content:afterUnpublish': (event, ctx) =>
-            queueReport(ctx, entryId(event.content)),
-        'content:afterSchedule': (event, ctx) =>
-            queueReport(ctx, entryId(event.content)),
-        'content:afterUnschedule': (event, ctx) =>
-            queueReport(ctx, entryId(event.content)),
-        'content:afterRestore': (event, ctx) =>
-            queueReport(ctx, entryId(event.content)),
+        'content:afterPublish': queueReport,
+        'content:afterUnpublish': queueReport,
+        'content:afterSchedule': queueReport,
+        'content:afterUnschedule': queueReport,
+        'content:afterRestore': queueReport,
         'content:afterDelete': async (event, ctx) => {
             const store = articles(ctx);
-            const found = await store.findByEntry(event.id);
+            const found = await store.findByEntry(event.collection, event.id);
             if (!found) return;
             if (event.permanent) await store.delete(found.articleId);
             await scheduleTask(ctx, {
@@ -205,7 +197,7 @@ const plugin: SandboxedPlugin = {
                 handleEditorPanel(
                     ctx,
                     routeCtx.ui?.surface === 'content-editor-panel'
-                        ? routeCtx.ui.entry.id
+                        ? routeCtx.ui.entry
                         : null
                 )
         }

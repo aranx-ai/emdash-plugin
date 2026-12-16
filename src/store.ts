@@ -364,10 +364,11 @@ export function articles(ctx: PluginContext) {
             return found;
         },
         async findByEntry(
+            collectionSlug: string,
             entryId: string
         ): Promise<{ articleId: string; record: ArticleRecord } | null> {
             const page = await collection.query({
-                where: { entryId },
+                where: { collection: collectionSlug, entryId },
                 limit: 1
             });
             const item = page.items[0];

@@ -19,9 +19,11 @@ const WRITE_LABELS: Record<EntryWrite['kind'], string> = {
  */
 export async function handleEditorPanel(
     ctx: PluginContext,
-    entryId: string | null
+    entry: { collection: string; id: string } | null
 ): Promise<{ blocks: Block[] }> {
-    const found = entryId ? await articles(ctx).findByEntry(entryId) : null;
+    const found = entry
+        ? await articles(ctx).findByEntry(entry.collection, entry.id)
+        : null;
     if (!found) {
         return {
             blocks: [

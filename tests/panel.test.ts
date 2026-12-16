@@ -196,6 +196,40 @@ describe('editor panel', () => {
         ]);
     }));
 
+    it('separates writes to a post and a page with the same ID', withHost(async (current) => {
+        await setup(current);
+        await current.fixtures.collection({
+            slug: 'pages',
+            label: 'Pages',
+            fields: [{ slug: 'title', label: 'Title', type: 'string' }]
+        });
+        const id = 'shared-entry';
+        const at = '2026-12-16T14:31:47.465Z';
+        for (const [collection, kind] of [
+            ['posts', 'imported'],
+            ['pages', 'updated']
+        ] as const) {
+            await current.fixtures.content(collection, {
+                id,
+                data: { title: collection }
+            });
+            await current.fixtures.plugin.storage(
+                'articles',
+                collection,
+                record({ entryId: id, collection, writes: [{ kind, at }] })
+            );
+        }
+
+        const post = await current.admin.loadEditorPanel(PANEL_ID, 'posts', id);
+        const page = await current.admin.loadEditorPanel(PANEL_ID, 'pages', id);
+        expect(writeRows(panelBlocks(post))).toEqual([
+            { change: 'Imported from Aranx', at }
+        ]);
+        expect(writeRows(panelBlocks(page))).toEqual([
+            { change: 'Updated from Aranx', at }
+        ]);
+    }));
+
     it('says when the entry did not come from Aranx', withHost(async (current) => {
         await setup(current);
         const created = await current.actions.content.create('posts', {
