@@ -9,6 +9,7 @@ import {
     runConfirmTask,
     runRotateTask
 } from './connect';
+import { handleEditorPanel } from './panel';
 import { articles } from './store';
 import {
     ImportRetryError,
@@ -194,6 +195,19 @@ const plugin: SandboxedPlugin = {
         admin: {
             permission: 'plugins:manage',
             handler: (routeCtx, ctx) => handleAdmin(ctx, routeCtx.input)
+        },
+        // The editor panel. EmDash opens it only for a user who may edit
+        // the entry. Without a permission, the route would need
+        // `plugins:manage`, and only admins would see the panel.
+        panel: {
+            permission: 'content:edit_own',
+            handler: (routeCtx, ctx) =>
+                handleEditorPanel(
+                    ctx,
+                    routeCtx.ui?.surface === 'content-editor-panel'
+                        ? routeCtx.ui.entry.id
+                        : null
+                )
         }
     }
 };

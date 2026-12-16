@@ -38,6 +38,9 @@
 
     "admin": {
         "pages": [{ "path": "/status", "label": "Aranx", "icon": "sparkles" }],
+        // Lists the plugin's writes to the entry. EmDash shows them as
+        // "Unknown author" in the revision history.
+        "editorPanels": [{ "id": "aranx", "title": "Aranx", "route": "panel" }],
         "settingsSchema": {
             // "Connect to Aranx" writes this one. It holds the API key and the
             // webhook secret as one value, so one write replaces both.

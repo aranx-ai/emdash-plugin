@@ -173,6 +173,23 @@ The page reads all settings and all plugin KV in one call each, so a button
 click and the full page stay within 8 subrequests. The plugin stores activity
 on the article record and sorts it by `activityAt`.
 
+## Who changed an entry
+
+EmDash records no author for a write by a sandboxed plugin. The revision
+history of an entry shows each import and update from Aranx as "Unknown
+author". The plugin cannot set the author: the sandbox content API has no
+author or actor argument, and EmDash 1.8 still has none.
+
+So the entry editor has an **Aranx** panel. It lists the last 10 imports
+and updates that the plugin made to the entry, newest first, with the time
+of each. An entry that did not come from Aranx says so. The panel opens for
+every user who can edit the entry. It needs EmDash 1.1 or later. Earlier
+versions ignore it.
+
+The plugin saves the list with the link in one call. Older links can show
+their last write if the activity still records it. A skipped change or a
+recovered draft without a verified writer adds nothing to the list.
+
 ## How it works
 
 The webhook route checks the signature, then queues a cron task and answers
@@ -338,6 +355,12 @@ Aranx repository has one for the Clem Around The Corner move:
 - The activity list shows the last change of each article, not every event.
   An article deleted in Aranx drops out of the list. Records from before
   0.2.0 show up after their next change.
+- The revision history shows the plugin's writes as "Unknown author". Other
+  plugins' writes show the same way. The **Aranx** panel tells them apart.
+  It shows relative times ("2 hours ago"), because Block Kit has no local
+  time format, while the revision history shows clock times.
+- The first publish of an entry that the plugin created writes a starting
+  revision without an author. The panel lists the import, not this publish.
 - Some features of the WordPress plugin need Aranx endpoints that the
   plugin API does not have: revoking the key on **Disconnect**, the hourly
   heartbeat that Aranx shows as "last seen", and key rotation without an

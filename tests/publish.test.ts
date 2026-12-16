@@ -27,6 +27,7 @@ function storedRecord(reported: Partial<ReportedState> | null): ArticleRecord {
         title: 'Article',
         activity: null,
         activityAt: null,
+        writes: [],
         reported: reported
             ? {
                   status: 'draft',
