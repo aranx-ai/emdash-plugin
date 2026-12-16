@@ -236,7 +236,8 @@ type ArticleStore = ReturnType<typeof articles>;
 type Slot =
     /** This run wrote the claim. Only this run creates the entry. */
     | { kind: 'claimed'; revision: string }
-    | { kind: 'linked'; record: ArticleRecord }
+    /** `revision` guards a write based on `record`, such as a skip. */
+    | { kind: 'linked'; record: ArticleRecord; revision: string }
     /** Another run wrote the claim and has not linked an entry yet. */
     | { kind: 'claim'; claim: ArticleClaim; revision: string };
 
@@ -256,7 +257,8 @@ async function openSlot(
         if (revision !== null) return { kind: 'claimed', revision };
     }
     const row = await store.getVersioned(articleId);
-    if (row?.record) return { kind: 'linked', record: row.record };
+    if (row?.record)
+        return { kind: 'linked', record: row.record, revision: row.revision };
     if (row?.claim)
         return { kind: 'claim', claim: row.claim, revision: row.revision };
     if (row && !readFirst) {
@@ -386,8 +388,10 @@ async function recoverClaim(
         withActivity(
             {
                 entryId: orphan.id,
-                // A same-title draft with another body may be an editor's.
-                entryVersion: current ? initialVersion(orphan) : null,
+                // The plugin cannot prove that a same-title draft is the one
+                // it created, so a recovered link gets no write permission,
+                // like a link from before 0.2.5.
+                entryVersion: null,
                 collection: claim.collection,
                 aranxUpdatedAt: current ? article.updatedAt : claim.updatedAt,
                 categoryIds,
@@ -498,6 +502,8 @@ async function skipConflict(
     ctx: PluginContext,
     articleId: string,
     record: ArticleRecord,
+    /** The row revision that `record` was read at. */
+    revision: string,
     item: ContentItem,
     skip: Skip
 ): Promise<void> {
@@ -507,7 +513,16 @@ async function skipConflict(
         expectedVersion: record.entryVersion,
         currentVersion: item.version
     });
-    const kept = { ...record, conflict: true };
+    // The conflict flag means the entry does not hold the Aranx content. A
+    // publish blocked only by a schedule leaves the applied content, so a
+    // retry after the editor cancels the schedule can still publish it.
+    const kept = {
+        ...record,
+        conflict:
+            skip.action === 'update' ||
+            record.conflict ||
+            !matchesWrite(record, item)
+    };
     if (skip.action === 'publish' && skip.requested) {
         await reportEntry(ctx, articleId, item, kept, CONFLICT_ERROR);
         return;
@@ -522,7 +537,10 @@ async function skipConflict(
             conflictEntryId: record.entryId
         });
     }
-    await articles(ctx).put(
+    // A conditional write: another task may have written a newer entry
+    // version since `record` was read, and this snapshot must not restore
+    // the older one.
+    const saved = await articles(ctx).link(
         articleId,
         withActivity(
             skip.action === 'update'
@@ -533,8 +551,15 @@ async function skipConflict(
                   }
                 : kept,
             { direction: 'in', kind: 'conflict', status: null, error: null }
-        )
+        ),
+        revision
     );
+    // The retry compares against the newer link. A skipped publish needs no
+    // retry: the task that wrote the newer link queued its own publish.
+    if (!saved && skip.action === 'update')
+        throw new ImportRetryError(
+            `Another run changed the record of article ${articleId}`
+        );
 }
 
 /**
@@ -723,7 +748,7 @@ export async function runArticleTask(
             !matchesWrite(record, current.item) ||
             current.item.scheduledAt != null
         ) {
-            await skipConflict(ctx, articleId, record, current.item, {
+            await skipConflict(ctx, articleId, record, slot.revision, current.item, {
                 action: 'update',
                 aranxUpdatedAt: article.updatedAt,
                 contentHash
@@ -921,8 +946,10 @@ export async function runPublishTask(
         return;
     }
     const store = articles(ctx);
-    const record = await store.get(task.articleId); // 2
+    const row = await store.getVersioned(task.articleId); // 2
+    const record = row?.record;
     if (
+        !row ||
         !record ||
         record.entryId !== task.entryId ||
         record.collection !== task.collection
@@ -947,7 +974,7 @@ export async function runPublishTask(
     // (scheduling does not advance the version), and keep telling Aranx
     // about an earlier skip until the plugin writes the entry again.
     const keep = () =>
-        skipConflict(ctx, task.articleId, record, item, {
+        skipConflict(ctx, task.articleId, record, row.revision, item, {
             action: 'publish',
             requested: task.requestedStatus !== null
         }); // 3 to 8
@@ -1149,7 +1176,16 @@ async function reportEntry(
     const saved = await store.link(
         articleId,
         withActivity(
-            { ...latest, reported: state },
+            {
+                ...latest,
+                reported: state,
+                // A skipped publish reports with a flagged copy. Keep the
+                // flag if the link still points at the same entry version.
+                conflict:
+                    latest.conflict ||
+                    (record.conflict &&
+                        latest.entryVersion === record.entryVersion)
+            },
             {
                 direction: 'out',
                 kind:

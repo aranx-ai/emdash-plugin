@@ -89,13 +89,13 @@ function fakeContext(
         http: { fetch },
         log: { warn }
     } as unknown as PluginContext;
-    const reported = () =>
-        (records.get(ARTICLE_ID) as ArticleRecord | undefined)?.reported;
+    const record = () => records.get(ARTICLE_ID) as ArticleRecord | undefined;
+    const reported = () => record()?.reported;
     const bodies = () =>
         fetch.mock.calls.map((call) =>
             JSON.parse(String((call as unknown as [string, RequestInit])[1].body))
         );
-    return { ctx, fetch, warn, reported, bodies };
+    return { ctx, fetch, warn, reported, bodies, stored: record };
 }
 
 function publishTask(requestedStatus: 'published' | 'draft' | null) {
@@ -153,7 +153,7 @@ describe('publish task', () => {
     );
 
     it('keeps a scheduled entry instead of publishing it on request', async () => {
-        const { ctx, fetch, bodies, reported } = fakeContext('published');
+        const { ctx, fetch, bodies, reported, stored } = fakeContext('published');
         const publish = vi.spyOn(ctx.content!, 'publish');
         vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
             _rev: 'rev-1',
@@ -173,6 +173,55 @@ describe('publish task', () => {
         expect(fetch).toHaveBeenCalledOnce();
         expect(bodies()[0]).toMatchObject({ publish_error: CONFLICT_ERROR });
         expect(reported()?.publishError).toBe(CONFLICT_ERROR);
+        // The entry holds the Aranx content, so a retry after the editor
+        // cancels the schedule may publish it.
+        expect(stored()?.conflict).toBe(false);
+    });
+
+    it('flags the link when an editor saved before a publish request', async () => {
+        const { ctx, stored } = fakeContext('published');
+        vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
+            _rev: 'rev-2',
+            item: { id: 'entry-1', status: 'draft', version: 2 }
+        } as never);
+
+        await runPublishTask(ctx, task);
+
+        expect(stored()?.conflict).toBe(true);
+        expect(stored()?.reported?.publishError).toBe(CONFLICT_ERROR);
+    });
+
+    it('does not restore an older link when another task wrote first', async () => {
+        const newer = { ...storedRecord(null), entryVersion: 3 };
+        const { ctx, stored } = fakeContext('published');
+        // Conditional storage whose row changed after this task read it.
+        Object.assign(ctx.storage.articles, {
+            getVersioned: async () => ({
+                value: storedRecord(null),
+                revision: 'old'
+            }),
+            compareAndSet: vi.fn(async (id: string, _revision: string) => {
+                await ctx.storage.articles.put(id, newer);
+                return { applied: false, revision: 'new' };
+            }),
+            compareAndDelete: async () => ({ applied: false })
+        });
+        // A live entry with an editor draft: a feed import skips the publish.
+        vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
+            _rev: 'rev-2',
+            item: {
+                id: 'entry-1',
+                status: 'published',
+                version: 2,
+                liveRevisionId: 'live',
+                draftRevisionId: 'editor-draft'
+            }
+        } as never);
+
+        // A feed import: no request, so no report.
+        await runPublishTask(ctx, publishTask(null));
+
+        expect(stored()).toEqual(newer);
     });
 
     it('keeps reporting an earlier conflict on a repeat publish request', async () => {

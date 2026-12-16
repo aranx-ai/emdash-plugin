@@ -228,9 +228,17 @@ version as seen and marks the link as in conflict. While the conflict
 lasts, the plugin publishes nothing for Aranx, and every status report
 carries the reason. The next Aranx write to the entry ends the conflict
 and clears the reason. A delayed conflict report is dropped if the link
-moved to another entry or the conflict ended. A status report merges into
-the current link with a conditional write, so it never restores an older
-entry version.
+moved to another entry or the conflict ended. A status report and a skip
+write the link conditionally, so neither restores an older entry version.
+A publish blocked only by a schedule does not flag the link: after the
+editor cancels the schedule, a new publish request can publish the Aranx
+content.
+
+Known limit: after several failures in a row (a lost conditional write, a
+failed queue call, or PATCH requests that arrive out of order), the Aranx
+article page can keep showing the conflict message after the conflict
+ended. No content is lost. The next published or scheduled report clears
+it.
 
 Links made before 0.2.5 have no saved version. The plugin skips content
 updates and publication on those links, even if nobody edited the entry.
