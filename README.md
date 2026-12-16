@@ -237,6 +237,14 @@ A publish blocked only by a schedule does not flag the link: after the
 editor cancels the schedule, a new publish request can publish the Aranx
 content.
 
+Known limit: two plugin tasks for the same article that overlap by a few
+seconds, such as a feed import and a webhook import in the same cron tick,
+or an import and a publish, can leave the link at an older version than
+the entry. The plugin then treats the entry as edited: it skips Aranx
+updates and publication for that entry and reports the conflict. No
+content is lost. Publish the entry in EmDash. A later release will
+serialize the tasks of one article.
+
 Known limit: after a failed queue call, a lost conditional write, or PATCH
 requests that arrive out of order, the Aranx article page can keep showing
 the conflict message after the conflict ended. No content is lost. The next published or scheduled report clears
