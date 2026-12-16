@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-    createPluginRuntimeTestHost,
-    type PluginRuntimeTestHost
-} from '@emdash-cms/plugin-test';
+import { describe, expect, it } from 'vitest';
+import type { PluginRuntimeTestHost } from '@emdash-cms/plugin-test';
+import { useRuntimeHost } from './runtime-host';
 import pkg from '../package.json' with { type: 'json' };
 import { parseArticle } from '../src/aranx-api';
 import { sign } from '../src/signature';
@@ -22,12 +20,7 @@ const PNG = new Uint8Array([
     78, 68, 174, 66, 96, 130
 ]);
 
-let host: PluginRuntimeTestHost | undefined;
-
-afterEach(async () => {
-    await host?.dispose();
-    host = undefined;
-});
+const withHost = useRuntimeHost('https://blog.example.com');
 
 function article(overrides: Record<string, unknown> = {}) {
     return {
@@ -83,10 +76,7 @@ function article(overrides: Record<string, unknown> = {}) {
     };
 }
 
-async function setup() {
-    host = await createPluginRuntimeTestHost({
-        site: { url: 'https://blog.example.com' }
-    });
+async function setup(host: PluginRuntimeTestHost) {
     await host.fixtures.collection({
         slug: 'posts',
         label: 'Posts',
@@ -108,8 +98,12 @@ async function setup() {
     });
     await host.fixtures.plugin.setting('apiKey', API_KEY);
     await host.fixtures.plugin.setting('webhookSecret', SECRET);
+    // Activation schedules a recurring feed on a quarter hour. Keep it
+    // beyond even the three-minute retry tick. Feed tests invoke it directly.
+    const now = Date.now();
+    host.scheduled.setTime(new Date(now + 15 * 60_000));
     await host.actions.plugin.activate();
-    return host;
+    host.scheduled.setTime(new Date(now));
 }
 
 async function deliver(
@@ -182,19 +176,23 @@ function patches(current: PluginRuntimeTestHost) {
 }
 
 describe('webhook receiver', () => {
-    it('rejects a bad signature and accepts a test event', async () => {
-        const current = await setup();
+    it('rejects a bad signature and accepts a test event', withHost(async (current) => {
+        await setup(current);
         expect(
             (await deliver(current, { event: 'test' }, 'wrong')).status
         ).toBe(401);
         const response = await deliver(current, { event: 'test' });
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ received: true });
-        expect(await current.inspect.scheduledTasks()).toHaveLength(1); // only the feed
-    });
+        const tasks = await current.inspect.scheduledTasks();
+        expect(tasks.map((task) => task.name)).toEqual(['feed']);
+        expect(Date.parse(String(tasks[0]!.nextRunAt))).toBeGreaterThan(
+            Date.now() + 3 * 60_000
+        );
+    }));
 
-    it('rejects a replayed delivery and another website', async () => {
-        const current = await setup();
+    it('rejects a replayed delivery and another website', withHost(async (current) => {
+        await setup(current);
         const stale = await deliver(current, {
             event: 'test',
             timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString()
@@ -205,10 +203,10 @@ describe('webhook receiver', () => {
             (await deliver(current, { event: 'test', website_id: 'website-2' }))
                 .status
         ).toBe(400);
-    });
+    }));
 
-    it('answers the signed feature check', async () => {
-        const current = await setup();
+    it('answers the signed feature check', withHost(async (current) => {
+        await setup(current);
         const timestamp = new Date().toISOString();
         const headers = {
             'x-webhook-timestamp': timestamp,
@@ -230,17 +228,16 @@ describe('webhook receiver', () => {
             headers: { 'x-webhook-timestamp': timestamp }
         });
         expect(unsigned.status).toBe(401);
-    });
+    }));
 
-    it('answers 503 until the secret is saved', async () => {
-        host = await createPluginRuntimeTestHost();
+    it('answers 503 until the secret is saved', withHost(async (host) => {
         expect((await deliver(host, { event: 'test' })).status).toBe(503);
-    });
+    }));
 });
 
 describe('article import', () => {
-    it('publishes an article, assigns its category, and reports the live URL', async () => {
-        const current = await setup();
+    it('publishes an article, assigns its category, and reports the live URL', withHost(async (current) => {
+        await setup(current);
         const response = await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -296,10 +293,10 @@ describe('article import', () => {
                 }
             }
         ]);
-    });
+    }));
 
-    it('saves a draft for Push as Draft and reports it', async () => {
-        const current = await setup();
+    it('saves a draft for Push as Draft and reports it', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -315,10 +312,10 @@ describe('article import', () => {
         expect(patches(current).map((patch) => patch.body)).toEqual([
             { status: 'draft' }
         ]);
-    });
+    }));
 
-    it('updates a live entry in place and keeps it live', async () => {
-        const current = await setup();
+    it('updates a live entry in place and keeps it live', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -367,10 +364,10 @@ describe('article import', () => {
             requests.filter((request) => request.url === FEATURED)
         ).toHaveLength(1);
         expect(patches(current)).toHaveLength(1);
-    });
+    }));
 
-    it('leaves the entry alone when only the Aranx update time changes', async () => {
-        const current = await setup();
+    it('leaves the entry alone when only the Aranx update time changes', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -405,12 +402,12 @@ describe('article import', () => {
             await current.inspect.storage.get('articles', ARTICLE_ID)
         ).toMatchObject({ aranxUpdatedAt: '2026-11-02T10:00:00.000Z' });
         expect(patches(current)).toHaveLength(1);
-    });
+    }));
 
     it.each(['edit', 'legacy', 'publish', 'schedule'] as const)(
         'keeps the EmDash revision on a conflict (%s)',
-        async (scenario) => {
-            const current = await setup();
+        withHost(async (current, scenario) => {
+            await setup(current);
             await deliver(current, {
                 event: 'article.published',
                 article_id: ARTICLE_ID,
@@ -493,11 +490,11 @@ describe('article import', () => {
             const sent = patches(current);
             expect(sent).toHaveLength(2);
             expect(sent[1].body).toMatchObject({ publish_error: CONFLICT_ERROR });
-        }
+        })
     );
 
-    it('updates categories without publishing an editor draft', async () => {
-        const current = await setup();
+    it('updates categories without publishing an editor draft', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -540,10 +537,10 @@ describe('article import', () => {
         expect(
             await current.inspect.storage.get('articles', ARTICLE_ID)
         ).toMatchObject({ categoryIds: ['8'] });
-    });
+    }));
 
-    it('keeps an adopted entry until the article changes in Aranx', async () => {
-        const current = await setup();
+    it('keeps an adopted entry until the article changes in Aranx', withHost(async (current) => {
+        await setup(current);
         const entry = await current.fixtures.content('posts', {
             slug: 'demarrer-un-blog',
             status: 'published',
@@ -608,10 +605,10 @@ describe('article import', () => {
             status: 'published',
             data: { title: 'How to start a blog in 2027' }
         });
-    });
+    }));
 
-    it('moves the entry to the trash when the article is deleted', async () => {
-        const current = await setup();
+    it('moves the entry to the trash when the article is deleted', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -635,10 +632,10 @@ describe('article import', () => {
 
         expect(await current.inspect.content.list('posts')).toHaveLength(0);
         expect(await current.inspect.storage.list('articles')).toHaveLength(0);
-    });
+    }));
 
-    it('reports the new state when an editor unpublishes the entry', async () => {
-        const current = await setup();
+    it('reports the new state when an editor unpublishes the entry', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -665,7 +662,7 @@ describe('article import', () => {
             expect.objectContaining({ status: 'published' }),
             { status: 'draft', url: null }
         ]);
-    });
+    }));
 });
 
 describe('one entry per article', () => {
@@ -694,8 +691,8 @@ describe('one entry per article', () => {
         await queuePatch(current);
     }
 
-    it('links the entry of a run that failed before it saved the link', async () => {
-        const current = await setup();
+    it('links the entry of a run that failed before it saved the link', withHost(async (current) => {
+        await setup(current);
         await claim(current, 5 * 60 * 1000);
         const orphan = await current.fixtures.content('posts', {
             status: 'draft',
@@ -722,10 +719,10 @@ describe('one entry per article', () => {
         expect(patches(current).map((patch) => patch.body)).toEqual([
             { status: 'draft' }
         ]);
-    });
+    }));
 
-    it('waits while another run holds the claim', async () => {
-        const current = await setup();
+    it('waits while another run holds the claim', withHost(async (current) => {
+        await setup(current);
         await claim(current, 0);
 
         await publishDraft(current);
@@ -735,10 +732,10 @@ describe('one entry per article', () => {
         expect(
             (await current.inspect.scheduledTasks()).map((task) => task.name)
         ).toContain(`article_${ARTICLE_ID}_draft`);
-    });
+    }));
 
-    it('clears a stale claim without an entry, then creates the entry on retry', async () => {
-        const current = await setup();
+    it('clears a stale claim without an entry, then creates the entry on retry', withHost(async (current) => {
+        await setup(current);
         await claim(current, 5 * 60 * 1000);
 
         await publishDraft(current);
@@ -759,10 +756,10 @@ describe('one entry per article', () => {
         expect(
             await current.inspect.storage.get('articles', ARTICLE_ID)
         ).toMatchObject({ entryId: entries[0]!.id });
-    });
+    }));
 
-    it('imports once when the webhook task and the feed task are both queued', async () => {
-        const current = await setup();
+    it('imports once when the webhook task and the feed task are both queued', withHost(async (current) => {
+        await setup(current);
         await publishDraft(current);
         const params = new URLSearchParams({
             include_deleted: 'true',
@@ -787,12 +784,12 @@ describe('one entry per article', () => {
         expect(
             current.http.requests().filter((request) => request.url === FEATURED)
         ).toHaveLength(1);
-    });
+    }));
 });
 
 describe('change feed', () => {
-    it('imports articles as drafts and never publishes them', async () => {
-        const current = await setup();
+    it('imports articles as drafts and never publishes them', withHost(async (current) => {
+        await setup(current);
         const params = new URLSearchParams({
             include_deleted: 'true',
             limit: '3',
@@ -825,10 +822,10 @@ describe('change feed', () => {
         expect(await current.inspect.kv.get('feed')).toMatchObject({
             cursor: 'cursor-1'
         });
-    });
+    }));
 
-    it('names the plugin version on every Aranx API call, with no extra call', async () => {
-        const current = await setup();
+    it('names the plugin version on every Aranx API call, with no extra call', withHost(async (current) => {
+        await setup(current);
         const params = new URLSearchParams({
             include_deleted: 'true',
             limit: '3',
@@ -867,10 +864,10 @@ describe('change feed', () => {
                 `Aranx-EmDash-Plugin/${pkg.version}`
             );
         }
-    });
+    }));
 
-    it('skips new articles created before the conversion', async () => {
-        const current = await setup();
+    it('skips new articles created before the conversion', withHost(async (current) => {
+        await setup(current);
         await current.fixtures.plugin.kv('feed', {
             cursor: null,
             lastRunAt: null,
@@ -909,7 +906,7 @@ describe('change feed', () => {
             cursor: 'cursor-1',
             importAfter: '2026-11-05T00:00:00.000Z'
         });
-    });
+    }));
 });
 
 describe('admin page', () => {
@@ -967,16 +964,15 @@ describe('admin page', () => {
             .catch(() => undefined);
     }
 
-    it('shows the webhook URL', async () => {
-        const current = await setup();
+    it('shows the webhook URL', withHost(async (current) => {
+        await setup(current);
         const page = await current.admin.loadPage('/status');
         expect(JSON.stringify(page)).toContain(
             'https://blog.example.com/_emdash/api/plugins/aranx/webhook'
         );
-    });
+    }));
 
-    it('welcomes a site that is not connected', async () => {
-        host = await createPluginRuntimeTestHost();
+    it('welcomes a site that is not connected', withHost(async (host) => {
         const page = (await host.admin.loadPage('/status')) as unknown as Page;
         const [welcome] = find(page, 'empty');
         expect(welcome).toMatchObject({
@@ -987,10 +983,10 @@ describe('admin page', () => {
             label: 'What happens when you connect?'
         });
         expect(find(page, 'table')).toHaveLength(0);
-    });
+    }));
 
-    it('lists the import and the report in the sync activity', async () => {
-        const current = await setup();
+    it('lists the import and the report in the sync activity', withHost(async (current) => {
+        await setup(current);
         await deliver(current, {
             event: 'article.published',
             article_id: ARTICLE_ID,
@@ -1022,20 +1018,20 @@ describe('admin page', () => {
         expect(stat(page, 'Status')).toBe('Active');
         expect(stat(page, 'Articles')).toBe(1);
         expect(stat(page, 'Last event from Aranx')).toBe('Just now');
-    });
+    }));
 
-    it('shows a test event from Aranx as the last event', async () => {
-        const current = await setup();
+    it('shows a test event from Aranx as the last event', withHost(async (current) => {
+        await setup(current);
         await deliver(current, { event: 'test' });
         const page = (await current.admin.loadPage('/status')) as unknown as Page;
         const item = find(page, 'stats')
             .flatMap((block) => block.items as Array<Record<string, unknown>>)
             .find((entry) => entry.label === 'Last event from Aranx');
         expect(item).toMatchObject({ value: 'Just now', description: 'test' });
-    });
+    }));
 
-    it('shows where Aranx fields go, with the SEO panel', async () => {
-        const current = await setup();
+    it('shows where Aranx fields go, with the SEO panel', withHost(async (current) => {
+        await setup(current);
         const page = (await current.admin.loadPage('/status')) as unknown as Page;
         const fields = find(page, 'fields').flatMap(
             (block) => block.fields as Array<{ label: string; value: string }>
@@ -1047,10 +1043,10 @@ describe('admin page', () => {
                 { label: 'SEO title and description', value: 'EmDash SEO panel' }
             ])
         );
-    });
+    }));
 
-    it('says the connection is lost when Aranx refuses the key', async () => {
-        const current = await setup();
+    it('says the connection is lost when Aranx refuses the key', withHost(async (current) => {
+        await setup(current);
         await feedAnswers(
             current,
             Response.json({ error: 'invalid_api_key' }, { status: 401 })
@@ -1071,10 +1067,10 @@ describe('admin page', () => {
         expect(buttons).toContainEqual(
             expect.objectContaining({ label: 'Reconnect', action_id: 'connect' })
         );
-    });
+    }));
 
-    it('clears the feed error after a good run', async () => {
-        const current = await setup();
+    it('clears the feed error after a good run', withHost(async (current) => {
+        await setup(current);
         await current.fixtures.plugin.kv('feed', {
             cursor: null,
             lastRunAt: null,
@@ -1094,10 +1090,10 @@ describe('admin page', () => {
             error: null,
             lastRunAt: expect.any(String)
         });
-    });
+    }));
 
-    it('disconnects: deletes the keys and stops the webhook', async () => {
-        const current = await setup();
+    it('disconnects: deletes the keys and stops the webhook', withHost(async (current) => {
+        await setup(current);
         await deliver(current, { event: 'test' });
 
         const page = (await current.admin.act('/status', 'disconnect')) as unknown as Page;
@@ -1118,5 +1114,5 @@ describe('admin page', () => {
         const response = await deliver(current, { event: 'test' });
         expect(response.status).toBe(401);
         expect(await response.json()).toEqual({ error: 'disconnected' });
-    });
+    }));
 });
