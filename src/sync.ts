@@ -415,7 +415,7 @@ async function removeArticle(
  * A run claimed the article and ended before it wrote the link record.
  * EmDash logged that run as failed, but it may have created the entry. Link
  * that entry instead of creating a second one. Without one, clear the claim
- * and fail, so the retry creates the entry. Worst case: 5 calls.
+ * and fail, so the retry creates the entry. Worst case: 4 calls.
  */
 async function recoverClaim(
     ctx: PluginContext,
@@ -498,11 +498,10 @@ async function recoverClaim(
             `Linked entry ${orphan.id} to article ${article.id}. The retry checks the newer Aranx content.`
         );
     }
-    ctx.log.warn('Linked the entry of an Aranx import that failed', {
+    console.warn('Linked the entry of an Aranx import that failed', {
         articleId: article.id,
-        entryId: orphan.id,
-        claimedAt: claim.at
-    }); // 5
+        entryId: orphan.id
+    });
 }
 
 /**
@@ -580,7 +579,7 @@ type Skip =
      * version as seen, so a later `updated_at` bump with the same content
      * (such as the conflict report itself) does not repeat the skip and
      * report. The report runs as its own task: the article task has no
-     * subrequests left. 2 calls.
+     * subrequests left. 1 call.
      */
     | { action: 'update'; aranxUpdatedAt: string; contentHash: string }
     /**
@@ -596,7 +595,8 @@ async function skipConflict(
     item: ContentItem,
     skip: Skip
 ): Promise<void> {
-    ctx.log.warn(`Skipped Aranx ${skip.action} to keep the EmDash entry`, {
+    const log = skip.action === 'update' ? console : ctx.log;
+    log.warn(`Skipped Aranx ${skip.action} to keep the EmDash entry`, {
         articleId,
         entryId: record.entryId,
         expectedVersion: record.entryVersion,
@@ -856,7 +856,7 @@ async function saveArticle(
                 action: 'update',
                 aranxUpdatedAt: article.updatedAt,
                 contentHash
-            }); // 8, 9
+            }); // 8
             return;
         }
         try {
@@ -991,11 +991,10 @@ export async function runTermsTask(
                 remove
             ); // 9
         }
-    } catch (error) {
+    } catch {
         // Categories are optional. A site without the taxonomy still gets the post.
-        ctx.log.warn('Could not assign Aranx categories', {
-            articleId: task.articleId,
-            error: error instanceof Error ? error.message : String(error)
+        console.warn('Could not assign Aranx categories', {
+            articleId: task.articleId
         });
     }
     if (task.termsOnly && !task.requestedStatus) return;

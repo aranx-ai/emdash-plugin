@@ -4,6 +4,7 @@ import {
     type SandboxedPlugin
 } from 'emdash/plugin';
 import { handleAdmin } from './admin';
+import { AranxApiError } from './aranx-api';
 import {
     handleConnectCallback,
     runConfirmTask,
@@ -88,18 +89,6 @@ const CRON_TIMEOUT_MS = 25_000;
 /** A run this slow is close to CRON_TIMEOUT_MS. */
 const SLOW_TASK_MS = 20_000;
 
-function describeError(error: unknown): Record<string, unknown> {
-    if (!(error instanceof Error)) return { message: String(error) };
-    const code = (error as { code?: unknown }).code;
-    return {
-        name: error.name,
-        message: error.message,
-        ...(code !== undefined && { code: String(code) }),
-        stack: error.stack ?? null,
-        ...(error.cause !== undefined && { cause: describeError(error.cause) })
-    };
-}
-
 const plugin: SandboxedPlugin = {
     hooks: {
         'plugin:activate': async (_event, ctx) => {
@@ -114,28 +103,22 @@ const plugin: SandboxedPlugin = {
                 try {
                     await runTask(ctx, task);
                 } catch (error) {
-                    const details = describeError(error);
-                    const level =
-                        error instanceof ImportRetryError ? 'warn' : 'error';
-                    try {
-                        ctx.log[level](
-                            `Task ${event.name} failed: ${String(details.message)}`,
-                            {
-                                task: event.name,
-                                elapsedMs: Date.now() - started,
-                                error: details
-                            }
-                        );
-                    } catch {
-                        // The log call must not hide the task error.
-                    }
+                    // The task may have spent all ten calls. Console bypasses
+                    // bridge redaction, so never log payloads or error text.
+                    const retry = error instanceof ImportRetryError;
+                    console[retry ? 'warn' : 'error']('Aranx task failed', {
+                        task: task.kind,
+                        elapsedMs: Date.now() - started,
+                        ...(retry && { code: error.code }),
+                        ...(error instanceof AranxApiError && { status: error.status })
+                    });
                     throw error;
                 }
                 const elapsedMs = Date.now() - started;
                 if (elapsedMs >= SLOW_TASK_MS) {
                     // A cover update can use all ten bridge calls.
-                    console.warn(`Task ${event.name} took ${elapsedMs} ms`, {
-                        task: event.name,
+                    console.warn('Slow Aranx task', {
+                        task: task.kind,
                         elapsedMs
                     });
                 }

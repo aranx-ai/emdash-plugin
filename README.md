@@ -286,8 +286,9 @@ For a new entry, the `article` task claims the article before creating it.
    Without one, it clears the claim and fails, so the retry creates the
    entry.
 
-A task that fails logs the error name, message, code, and stack, with the
-task name and the run time.
+A failed task logs its type, run time, and the retry code or Aranx HTTP
+status when available. Error messages can contain private data, so the
+plugin omits them from console logs.
 
 The sandbox cannot set the `X-Aranx-Webhook-Features` header. The route
 answers the signed `GET` feature check with

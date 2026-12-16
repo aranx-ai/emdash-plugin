@@ -59,6 +59,8 @@ interface World {
     entries: Entry[];
     rows: Map<string, { value: unknown; revision: string }>;
     uploads: string[];
+    categoryTerms: Record<string, string>;
+    terms: Set<string>;
     scheduled: Map<string, Record<string, unknown> | undefined>;
     logs: Array<{ level: string; message: string; data: unknown }>;
     articleStatus: number;
@@ -70,6 +72,8 @@ function createWorld(): World {
         entries: [],
         rows: new Map(),
         uploads: [],
+        categoryTerms: {},
+        terms: new Set(),
         scheduled: new Map(),
         logs: [],
         articleStatus: 200
@@ -87,6 +91,7 @@ interface Control {
     kvCredentials?: boolean;
     /** After this call returns, every later call of the run throws. */
     dieAfter?: string;
+    failAt?: string;
     /** The run waits before this call until `until` resolves. */
     pauseBefore?: { call: string; until: Promise<void>; reached: () => void };
     /** The run waits after this call until `until` resolves. */
@@ -121,6 +126,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 await control.pauseBefore.until;
             }
             if (dead) throw new Error(`The run ended before ${name}`);
+            if (control.failAt === name) throw new Error('Failure with private details');
             const result = await fn(...args);
             if (control.dieAfter === name) dead = true;
             if (control.pauseAfter?.call === name && !paused) {
@@ -161,9 +167,29 @@ function makeContext(world: World, control: Control = {}): PluginContext {
             get: guard('settings.get', () => null)
         },
         kv: {
-            get: guard('kv.get', () => control.kvCredentials
+            get: guard('kv.get', (key: string) => key === 'categoryTerms'
+                ? structuredClone(world.categoryTerms)
+                : control.kvCredentials
                 ? { apiKey: 'arx_sk_test', webhookSecret: 'arx_whsec_test' }
-                : null)
+                : null),
+            set: guard('kv.set', (_key: string, value: Record<string, string>) => {
+                world.categoryTerms = structuredClone(value);
+            })
+        },
+        taxonomies: {
+            getTerms: guard('getTerms', () => []),
+            createTerm: guard('createTerm', (_name: string, term: { slug: string }) =>
+                ({ id: term.slug })),
+            getEntryTerms: guard('getEntryTerms', () =>
+                [...world.terms].map((id) => ({ id }))),
+            addEntryTerms: guard('addEntryTerms',
+                (_collection: string, _entry: string, _taxonomy: string, ids: string[]) => {
+                    for (const id of ids) world.terms.add(id);
+                }),
+            removeEntryTerms: guard('removeEntryTerms',
+                (_collection: string, _entry: string, _taxonomy: string, ids: string[]) => {
+                    for (const id of ids) world.terms.delete(id);
+                })
         },
         http: {
             fetch: guard('http.fetch', (url: string) => {
@@ -375,8 +401,10 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 count('log.warn');
                 world.logs.push({ level: 'warn', message, data });
             },
-            error: (message: string, data?: unknown) =>
-                world.logs.push({ level: 'error', message, data })
+            error: (message: string, data?: unknown) => {
+                count('log.error');
+                world.logs.push({ level: 'error', message, data });
+            }
         }
     };
     if (control.storage && control.storage !== 'updateIf')
@@ -384,6 +412,34 @@ function makeContext(world: World, control: Control = {}): PluginContext {
     if (control.storage === 'legacy')
         Object.assign(ctx.storage.articles, { compareAndSet: undefined });
     return ctx as unknown as PluginContext;
+}
+
+const hook = plugin.hooks?.cron as unknown as {
+    timeout: number;
+    handler: (event: CronEvent, ctx: PluginContext) => Promise<void>;
+};
+const cron = hook.handler;
+
+// A successful one-shot task disappears. A failed one keeps its queue slot,
+// which another schedule of the same name can overwrite before the retry.
+async function tick(world: World, name: string, control: Control = {}) {
+    const data = world.scheduled.get(name);
+    if (!data) throw new Error(`Missing task ${name}`);
+    const calls = control.calls ?? [];
+    try {
+        await cron({ name, data, scheduledAt: new Date().toISOString() },
+            makeContext(world, { ...control, calls }));
+        world.scheduled.delete(name);
+    } finally {
+        expect(calls.length, calls.join(', ')).toBeLessThanOrEqual(10);
+    }
+}
+
+async function drain(world: World, control: Control = {}) {
+    for (let i = 0; world.scheduled.size && i < 20; i++) {
+        await tick(world, [...world.scheduled.keys()][0]!, control);
+    }
+    expect(world.scheduled.size).toBe(0);
 }
 
 /** One run of an `article` task. */
@@ -440,6 +496,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
 });
 
@@ -900,7 +957,7 @@ describe('one entry per Aranx article', () => {
         await nextChange(world, 3);
     });
 
-    it('counts the warning and report queue on a skipped cover update', async () => {
+    it('queues the report without spending a bridge call on the skip warning', async () => {
         const world = createWorld();
         world.article = article({ images: [] });
         await run(world, 'draft');
@@ -908,7 +965,7 @@ describe('one entry per Aranx article', () => {
         world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
         const calls: string[] = [];
         await runArticleTask(makeContext(world, { calls }), ARTICLE_ID, null, true);
-        expect(calls).toHaveLength(10);
+        expect(calls).toHaveLength(9);
         expect(row(world)).toMatchObject({ conflict: true, entryVersion: 1 });
         expect(world.entries[0]?.data.featured_image).toBeUndefined();
     });
@@ -934,12 +991,6 @@ describe('one entry per Aranx article', () => {
 });
 
 describe('task failure log', () => {
-    const hook = plugin.hooks?.cron as unknown as {
-        timeout: number;
-        handler: (event: CronEvent, ctx: PluginContext) => Promise<void>;
-    };
-    const cron = hook.handler;
-
     it('gives a task 25 s, not the 5 s default (2026-12-09)', () => {
         expect(hook.timeout).toBe(25_000);
     });
@@ -972,30 +1023,70 @@ describe('task failure log', () => {
         }
     });
 
-    it('logs the error message and stack of a failed task', async () => {
+    it('logs a failed KV publish after call ten without exposing the error', async () => {
+        const world = createWorld();
+        world.article = article({ categories: [] });
+        await run(world, 'published');
+        const calls: string[] = [];
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        await expect(tick(world, `publish_${ARTICLE_ID}`, {
+            calls, kvCredentials: true, failAt: 'http.fetch'
+        })).rejects.toThrow('Failure with private details');
+        expect(calls).toHaveLength(10);
+        expect(error).toHaveBeenCalledOnce();
+        expect(JSON.stringify(error.mock.calls)).not.toContain('private details');
+    });
+
+    it('queues publish after term removal fails with two new categories', async () => {
+        const world = createWorld();
+        world.categoryTerms = { old: 'old' };
+        world.terms.add('old');
+        world.article = article({ categories: [
+            { id: '7', name: 'Food', slug: 'food' },
+            { id: '8', name: 'News', slug: 'news' }
+        ] });
+        await run(world, 'published');
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const calls: string[] = [];
+        await tick(world, `terms_${ARTICLE_ID}`, { calls, failAt: 'removeEntryTerms' });
+        expect(calls).toContain('removeEntryTerms');
+        expect(warn).toHaveBeenCalledOnce();
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');
+        await drain(world);
+        expect(live(world)[0]?.status).toBe('published');
+    });
+
+    it('keeps a skipped cover update within budget when it loses the lock', async () => {
+        const world = createWorld();
+        world.article = article({ images: [] });
+        await run(world, 'draft');
+        world.entries[0]!.version = 2;
+        world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
+        world.scheduled.set('import', { kind: 'article', articleId: ARTICLE_ID, linked: true });
+        const hold = gate();
+        const calls: string[] = [];
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const skip = tick(world, 'import', {
+            calls, pauseAfter: { call: 'cron.schedule', ...hold }
+        });
+        await hold.paused;
+        at(6 * MINUTE);
+        await run(world, null);
+        hold.open();
+        await expect(skip).rejects.toMatchObject({ name: 'ImportRetryError' });
+        expect(warn).toHaveBeenCalledWith(
+            expect.any(String), expect.objectContaining({ code: 'IMPORT_RETRY' })
+        );
+    });
+
+    it('logs only the task and HTTP status for an API failure', async () => {
         const world = createWorld();
         world.articleStatus = 500;
-        const event: CronEvent = {
-            name: `article_${ARTICLE_ID}_draft`,
-            data: { kind: 'article', articleId: ARTICLE_ID, requestedStatus: 'draft' },
-            scheduledAt: new Date().toISOString()
-        };
-
-        await expect(cron(event, makeContext(world))).rejects.toThrow(
-            'failed with 500'
-        );
-
-        const [entry] = world.logs.filter((log) => log.level === 'error');
-        expect(entry?.message).toContain(
-            `Task article_${ARTICLE_ID}_draft failed: Aranx API GET`
-        );
-        expect(entry?.data).toMatchObject({
-            task: `article_${ARTICLE_ID}_draft`,
-            error: {
-                name: 'AranxApiError',
-                message: expect.stringContaining('failed with 500'),
-                stack: expect.stringContaining('AranxApiError')
-            }
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        world.scheduled.set('import', { kind: 'article', articleId: ARTICLE_ID });
+        await expect(tick(world, 'import')).rejects.toThrow('failed with 500');
+        expect(error).toHaveBeenCalledWith(expect.any(String), {
+            task: 'article', status: 500, elapsedMs: 0
         });
     });
 });
