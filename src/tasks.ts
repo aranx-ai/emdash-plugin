@@ -65,7 +65,17 @@ export type Task =
           collection: string;
           requestedStatus: RequestedStatus | null;
       }
-    | { kind: 'report'; articleId: string; gone: boolean }
+    | {
+          kind: 'report';
+          articleId: string;
+          gone: boolean;
+          /**
+           * Set when the plugin skipped an Aranx change to keep this entry's
+           * EmDash version. The report is dropped if the link moved to
+           * another entry or the conflict ended.
+           */
+          conflictEntryId?: string;
+      }
     | { kind: 'feed' }
     /** Trades the one-time code of an Aranx "Reconnect" for new keys. */
     | { kind: 'rotate'; code: string }
@@ -113,9 +123,14 @@ function taskName(task: Task): string {
             return task.requestedStatus
                 ? `article_${namePart(task.articleId)}_${task.requestedStatus}`
                 : `article_${namePart(task.articleId)}`;
+        case 'report':
+            // A content hook would replace a pending conflict report of the
+            // same name and drop its reason.
+            return task.conflictEntryId
+                ? `report_${namePart(task.articleId)}_conflict`
+                : `report_${namePart(task.articleId)}`;
         case 'terms':
         case 'publish':
-        case 'report':
             return `${task.kind}_${namePart(task.articleId)}`;
         case 'rotate':
         case 'confirm':
@@ -192,7 +207,15 @@ export function parseTask(event: CronEvent): Task | null {
                   }
                 : null;
         case 'report':
-            return { kind: 'report', articleId, gone: data.gone === true };
+            return {
+                kind: 'report',
+                articleId,
+                gone: data.gone === true,
+                ...(typeof data.conflictEntryId === 'string' &&
+                    data.conflictEntryId && {
+                        conflictEntryId: data.conflictEntryId
+                    })
+            };
         default:
             return null;
     }

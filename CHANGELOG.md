@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5
+
+### Fixed
+
+- A later Aranx import could overwrite an editor's work or publish a
+  pending draft. The plugin now skips updates and publication if the
+  EmDash entry version changed, the entry is scheduled in EmDash, or the
+  link has no saved version. This includes existing links from earlier
+  releases. Check **Recent sync activity** for skipped changes. Aranx shows
+  the reason on the article page for a skipped update and for a skipped
+  publish it asked for, until the plugin writes the entry again. A link
+  recovered after an interrupted create gets no write permission, like a
+  link from an earlier release.
+
 ## 0.2.4
 
 ### Fixed

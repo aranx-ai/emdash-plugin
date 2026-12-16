@@ -50,6 +50,7 @@ interface Entry {
     status: string;
     createdAt: string;
     trashed: boolean;
+    version?: number;
 }
 
 interface World {
@@ -80,6 +81,8 @@ const row = (world: World) =>
     world.rows.get(ARTICLE_ID)?.value as Record<string, unknown> | undefined;
 
 interface Control {
+    calls?: string[];
+    kvCredentials?: boolean;
     /** After this call returns, every later call of the run throws. */
     dieAfter?: string;
     /** The run waits before this call until `until` resolves. */
@@ -103,6 +106,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
         fn: (...args: A) => R | Promise<R>
     ): (...args: A) => Promise<R> {
         return async (...args: A) => {
+            control.calls?.push(name);
             if (dead) throw new Error(`The run ended before ${name}`);
             if (control.pauseBefore?.call === name && !paused) {
                 paused = true;
@@ -120,6 +124,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
     }
     const item = (entry: Entry) => ({
         id: entry.id,
+        version: entry.version ?? 1,
         type: entry.collection,
         slug: null,
         status: entry.status,
@@ -139,13 +144,17 @@ function makeContext(world: World, control: Control = {}): PluginContext {
     return {
         url: (path: string) => `https://blog.example.com${path}`,
         settings: {
-            list: guard('settings.list', () => [
+            list: guard('settings.list', () => control.kvCredentials ? [] : [
                 { key: 'apiKey', value: 'arx_sk_test' },
                 { key: 'webhookSecret', value: 'arx_whsec_test' }
             ]),
             get: guard('settings.get', () => null)
         },
-        kv: { get: guard('kv.get', () => null) },
+        kv: {
+            get: guard('kv.get', () => control.kvCredentials
+                ? { apiKey: 'arx_sk_test', webhookSecret: 'arx_whsec_test' }
+                : null)
+        },
         http: {
             fetch: guard('http.fetch', (url: string) => {
                 if (url === ARTICLE_URL) {
@@ -254,6 +263,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 (_collection: string, id: string, data: Record<string, unknown>) => {
                     const entry = find(id);
                     if (!entry) throw notFound();
+                    entry.version = (entry.version ?? 1) + 1;
                     entry.data = { ...entry.data, ...data };
                     return item(entry);
                 }
@@ -264,6 +274,13 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 entry.trashed = true;
                 return true;
             }),
+            getVersioned: guard(
+                'content.getVersioned',
+                (_collection: string, id: string) => {
+                    const entry = find(id);
+                    return entry ? { item: item(entry), _rev: nextRevision() } : null;
+                }
+            ),
             get: guard('content.get', (_collection: string, id: string) => {
                 const entry = find(id);
                 return entry ? item(entry) : null;
@@ -501,7 +518,39 @@ describe('one entry per Aranx article', () => {
 
         expect(live(world)).toHaveLength(1);
         expect(trashed(world)).toHaveLength(0);
-        expect(row(world)).toMatchObject({ entryId: 'entry-1' });
+        // The creator restores the version of its own create, so the next
+        // Aranx change still updates the entry.
+        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 1 });
+        world.article = article({
+            title: 'Changed in Aranx',
+            updated_at: '2026-12-04T08:00:00.000Z'
+        });
+        at(3 * MINUTE);
+        await run(world, 'draft');
+        expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
+    });
+
+    it('counts both writes when two imports update the same version', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({
+            title: 'Changed in Aranx',
+            updated_at: '2026-12-04T08:00:00.000Z'
+        });
+        const hold = gate();
+        // Both runs pass the version check before either writes.
+        const first = run(world, 'draft', {
+            pauseBefore: { call: 'content.update', until: hold.until }
+        });
+        await settle();
+        await run(world, null);
+        expect(row(world)).toMatchObject({ entryVersion: 2 });
+
+        hold.open();
+        await first;
+
+        expect(row(world)).toMatchObject({ entryVersion: 3, conflict: false });
+        expect(world.entries[0]).toMatchObject({ version: 3 });
     });
 
     it('trashes the entry of a late run whose claim a later run cleared', async () => {
@@ -561,6 +610,32 @@ describe('one entry per Aranx article', () => {
         at(5 * SECOND);
         await run(world, 'draft');
         expect(live(world)).toHaveLength(1);
+    });
+
+    it.each([
+        { linked: true, kvCredentials: false, expected: 10 },
+        { linked: false, kvCredentials: false, expected: 9 },
+        { linked: true, kvCredentials: true, expected: 9 },
+        { linked: false, kvCredentials: true, expected: 10 }
+    ])('stays within budget with a new cover ($linked, $kvCredentials)', async ({
+        linked, kvCredentials, expected
+    }) => {
+        const world = createWorld();
+        world.article = article({ images: [] });
+        await run(world, 'draft');
+        world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
+        const calls: string[] = [];
+        const ctx = makeContext(world, { calls, kvCredentials });
+        await runArticleTask(ctx, ARTICLE_ID, null, linked);
+
+        expect(calls).toHaveLength(expected);
+        expect(calls.slice(-4)).toEqual([
+            'content.getVersioned', 'content.update', 'storage.compareAndSet', 'cron.schedule'
+        ]);
+        expect(world.entries[0]!.data.featured_image).toMatchObject(
+            linked && !kvCredentials ? { provider: 'local' } : { src: FEATURED }
+        );
+        expect(row(world)?.entryVersion).toBe(2);
     });
 
     it('updates a linked entry without a claim', async () => {

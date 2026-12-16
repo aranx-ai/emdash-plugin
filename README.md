@@ -160,7 +160,7 @@ WordPress plugin.
   answers `401` or `403` to the API key. The last one shows a banner, a
   **Reconnect** button, and the reasons it can happen.
 - **Recent sync activity:** the last change of each article, newest first.
-  `IN` means Aranx changed the entry (imported, updated). `OUT` means the
+  `IN` shows imports, updates, and skipped changes. `OUT` means the
   plugin sent the entry status to Aranx, or a site plugin refused the
   publish, with the reason. Each row links to the entry.
 - **Content and SEO:** which field of the collection gets the title, the
@@ -170,9 +170,8 @@ WordPress plugin.
   taxonomy, Aranx website ID, and the webhook URL for a manual setup.
 
 The page reads all settings and all plugin KV in one call each, so a button
-click and the full page stay within 8 subrequests. The activity list costs
-no extra write: the record write that each import and report makes anyway
-carries the activity, and the `activityAt` index sorts it.
+click and the full page stay within 8 subrequests. The plugin stores activity
+on the article record and sorts it by `activityAt`.
 
 ## How it works
 
@@ -190,7 +189,8 @@ chain of one-shot tasks:
 
 The plugin follows the Aranx integration contract:
 
-- The API is the source of truth. Entries are matched by the Aranx article ID.
+- The plugin matches entries by Aranx article ID. It sends status and URL
+  changes back to Aranx. Edits to the entry stay in EmDash.
 - `requested_status: "draft"` saves a draft. It never takes a live entry
   down.
 - An article found by the feed is saved as a draft. Only a webhook with
@@ -210,6 +210,54 @@ The plugin follows the Aranx integration contract:
   stores the version on the connection when it changes, so Aranx shows the
   version the site runs within 15 minutes of an update. The plugin has no
   heartbeat call.
+
+### Edits in EmDash
+
+The plugin records the EmDash entry version after it creates, updates, or
+publishes an entry. Before it updates or publishes again, it checks that
+version. A save in EmDash advances the version, even for an unpublished
+draft. A mismatch stops the update or publish. **Recent sync activity**
+shows **Skipped**. A status change that advances the version also stops
+later writes. Scheduling does not advance the version, so the plugin also
+skips updates and publication for an entry that has a schedule in EmDash.
+
+The plugin tells Aranx about a skipped content update, and about a skipped
+publish that Aranx asked for. It sends the reason in `publish_error`, and
+the Aranx article page shows it. The record keeps the skipped Aranx
+version as seen and marks the link as in conflict. While the conflict
+lasts, the plugin publishes nothing for Aranx, and every status report
+carries the reason. The next Aranx write to the entry ends the conflict
+and clears the reason. A delayed conflict report is dropped if the link
+moved to another entry or the conflict ended. A status report and a skip
+write the link conditionally, so neither restores an older entry version.
+So do imports. When two imports update the same entry version, the later
+one records both writes. A run that created an entry late restores the
+version of its create on a recovered link that still holds its content.
+A publish blocked only by a schedule does not flag the link: after the
+editor cancels the schedule, a new publish request can publish the Aranx
+content.
+
+Known limit: two plugin tasks for the same article that overlap by a few
+seconds, such as a feed import and a webhook import in the same cron tick,
+or an import and a publish, can leave the link at an older version than
+the entry. The plugin then treats the entry as edited: it skips Aranx
+updates and publication for that entry and reports the conflict. No
+content is lost. Publish the entry in EmDash. A later release will
+serialize the tasks of one article.
+
+Known limit: after a failed queue call, a lost conditional write, or PATCH
+requests that arrive out of order, the Aranx article page can keep showing
+the conflict message after the conflict ended. No content is lost. The next published or scheduled report clears
+it.
+
+Links made before 0.2.5 have no saved version. The plugin skips content
+updates and publication on those links, even if nobody edited the entry.
+It cannot verify who last saved it. Review and publish those entries in
+EmDash. Status reports, category-only sync, and trash handling still run.
+
+EmDash checks the revision again when it publishes. Its sandbox update
+method has no such condition. An editor who saves between the version
+check and the write can still lose that save.
 
 ### One entry per article
 
@@ -255,10 +303,11 @@ plugin does not create copies:
 - One `articles` storage row per Aranx article ID, with the entry ID, the
   collection, `aranxUpdatedAt: "1970-01-01T00:00:00.000Z"`, and
   `adopted: true`. The first import of an adopted article records its content
-  hash and categories and leaves the entry as it is. Later changes in Aranx
-  update the entry as usual. An Aranx edit before the first import becomes
-  the baseline and does not reach the entry, so edit no article until every
-  linked row has a `contentHash`.
+  hash and categories and leaves the entry as it is. It records the initial
+  version only if the entry is still at version 1 with no pending revision.
+  An Aranx edit before the first import becomes the baseline and does not
+  reach the entry, so edit no article until every linked row has a
+  `contentHash`.
 - `importAfter` (an ISO time) in the `feed` KV value. The feed does not
   import an unlinked article created before that time, because it was never
   on the site. A webhook still imports it.
@@ -293,7 +342,9 @@ Aranx repository has one for the Clem Around The Corner move:
   plugin API does not have: revoking the key on **Disconnect**, the hourly
   heartbeat that Aranx shows as "last seen", and key rotation without an
   approval. Body images stay on `images.aranx.com`, as in WordPress before
-  1.4.0. Only the featured image goes to the media library.
+  1.4.0. The plugin uses the CDN for the featured image too when reading
+  keys from KV or finding an unexpected link or missing entry would put
+  the upload over the ten-call budget.
 
 ## Develop
 

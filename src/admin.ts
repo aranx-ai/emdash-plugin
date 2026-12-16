@@ -578,6 +578,10 @@ function activityLabel(record: ArticleRecord): string {
             return 'Imported as a new entry';
         case 'updated':
             return 'Updated from Aranx';
+        case 'conflict':
+            return record.entryVersion == null
+                ? 'No saved version to compare'
+                : 'Kept the EmDash edits';
         case 'reported':
             return `Sent status: ${activity.status ?? 'unknown'}`;
         case 'refused':
@@ -593,7 +597,7 @@ function activityBlocks(
         { type: 'header', text: 'Recent sync activity' },
         {
             type: 'context',
-            text: 'The last change of each article between EmDash and Aranx. IN: Aranx changed the entry. OUT: the plugin sent the entry status to Aranx.'
+            text: 'The last change of each article between EmDash and Aranx. IN: Import from Aranx. OUT: the plugin sent the entry status to Aranx.'
         },
         {
             type: 'table',
@@ -620,7 +624,12 @@ function activityBlocks(
                     appearance: 'inline'
                 },
                 at: record.activityAt,
-                result: record.activity!.kind === 'refused' ? 'Error' : 'OK'
+                result:
+                    record.activity!.kind === 'conflict'
+                        ? 'Skipped'
+                        : record.activity!.kind === 'refused'
+                          ? 'Error'
+                          : 'OK'
             })),
             ...(cursor ? { next_cursor: cursor } : {}),
             empty_text:
