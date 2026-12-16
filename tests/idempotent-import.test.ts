@@ -518,7 +518,39 @@ describe('one entry per Aranx article', () => {
 
         expect(live(world)).toHaveLength(1);
         expect(trashed(world)).toHaveLength(0);
-        expect(row(world)).toMatchObject({ entryId: 'entry-1' });
+        // The creator restores the version of its own create, so the next
+        // Aranx change still updates the entry.
+        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 1 });
+        world.article = article({
+            title: 'Changed in Aranx',
+            updated_at: '2026-12-04T08:00:00.000Z'
+        });
+        at(3 * MINUTE);
+        await run(world, 'draft');
+        expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
+    });
+
+    it('counts both writes when two imports update the same version', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({
+            title: 'Changed in Aranx',
+            updated_at: '2026-12-04T08:00:00.000Z'
+        });
+        const hold = gate();
+        // Both runs pass the version check before either writes.
+        const first = run(world, 'draft', {
+            pauseBefore: { call: 'content.update', until: hold.until }
+        });
+        await settle();
+        await run(world, null);
+        expect(row(world)).toMatchObject({ entryVersion: 2 });
+
+        hold.open();
+        await first;
+
+        expect(row(world)).toMatchObject({ entryVersion: 3, conflict: false });
+        expect(world.entries[0]).toMatchObject({ version: 3 });
     });
 
     it('trashes the entry of a late run whose claim a later run cleared', async () => {
@@ -598,7 +630,7 @@ describe('one entry per Aranx article', () => {
 
         expect(calls).toHaveLength(expected);
         expect(calls.slice(-4)).toEqual([
-            'content.getVersioned', 'content.update', 'storage.put', 'cron.schedule'
+            'content.getVersioned', 'content.update', 'storage.compareAndSet', 'cron.schedule'
         ]);
         expect(world.entries[0]!.data.featured_image).toMatchObject(
             linked && !kvCredentials ? { provider: 'local' } : { src: FEATURED }

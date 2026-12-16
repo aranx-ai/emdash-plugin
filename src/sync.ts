@@ -448,18 +448,37 @@ async function recoverClaim(
 /**
  * This run created an entry, but its claim changed before the link write:
  * a later run took the article over. Keep the entry if that run linked it.
- * Otherwise move it to the trash. 1 or 2 calls.
+ * A recovering run cannot prove that the entry is its own and links it
+ * without a version. This run created it, so it restores the version of
+ * its create when the link still holds the same content. Otherwise move
+ * the entry to the trash. 1 or 2 calls.
  */
 async function dropLostEntry(
     ctx: PluginContext,
     store: ArticleStore,
     articleId: string,
-    collection: string,
-    entryId: string
+    created: ArticleRecord
 ): Promise<void> {
     const row = await store.getVersioned(articleId); // 1
-    if (row?.record?.entryId === entryId) return;
-    await ctx.content?.delete?.(collection, entryId).catch(ignoreNotFound); // 2
+    const linked = row?.record;
+    if (linked?.entryId === created.entryId) {
+        if (
+            linked.entryVersion === null &&
+            created.entryVersion !== null &&
+            linked.collection === created.collection &&
+            linked.contentHash === created.contentHash
+        ) {
+            await store.link(
+                articleId,
+                { ...linked, entryVersion: created.entryVersion },
+                row!.revision
+            ); // 2
+        }
+        return;
+    }
+    await ctx.content
+        ?.delete?.(created.collection, created.entryId)
+        .catch(ignoreNotFound); // 2
 }
 
 // Only explicit conversion links and recovered creates can establish a
@@ -676,18 +695,28 @@ export async function runArticleTask(
             record.adopted && writer.getVersioned
                 ? await writer.getVersioned(record.collection, record.entryId)
                 : null; // 5
-        await store.put(articleId, {
-            ...record,
-            aranxUpdatedAt: article.updatedAt,
-            contentHash,
-            categoryIds,
-            title: article.title,
-            ...(record.adopted && {
-                entryVersion: initialVersion(baseline?.item),
-                featuredUrl: featured?.url ?? null,
-                adopted: false
-            })
-        }); // 5 or 6
+        // Conditional: a publish may have saved a newer entry version since
+        // this run read the link. The retry starts from the newer link.
+        const saved = await store.link(
+            articleId,
+            {
+                ...record,
+                aranxUpdatedAt: article.updatedAt,
+                contentHash,
+                categoryIds,
+                title: article.title,
+                ...(record.adopted && {
+                    entryVersion: initialVersion(baseline?.item),
+                    featuredUrl: featured?.url ?? null,
+                    adopted: false
+                })
+            },
+            slot.kind === 'linked' ? slot.revision : ''
+        ); // 5 or 6
+        if (!saved)
+            throw new ImportRetryError(
+                `Another run changed the record of article ${articleId}`
+            );
         return;
     }
 
@@ -800,11 +829,39 @@ export async function runArticleTask(
     );
     if (slot.kind === 'claimed') {
         if (!(await store.link(articleId, next, slot.revision))) {
-            await dropLostEntry(ctx, store, articleId, collection, entryId); // 9, 10
+            await dropLostEntry(ctx, store, articleId, next); // 9, 10
             return;
         }
-    } else {
-        await store.put(articleId, next);
+    } else if (
+        slot.kind === 'linked' &&
+        !(await store.link(articleId, next, slot.revision))
+    ) {
+        // Another task wrote the link after this run read it, for example a
+        // second import of the same article or a publish. If it advanced the
+        // entry once from the same version, both writes reached the entry,
+        // so the entry is one version further. Anything else retries, and
+        // the retry checks the newer link.
+        const row = await store.getVersioned(articleId); // 9
+        const latest = row?.record;
+        if (
+            !row ||
+            !latest ||
+            latest.entryId !== entryId ||
+            entryVersion === null ||
+            latest.entryVersion !== entryVersion ||
+            !(await store.link(
+                articleId,
+                {
+                    ...next,
+                    entryVersion: entryVersion + 1,
+                    reported: latest.reported
+                },
+                row.revision
+            )) // 10
+        )
+            throw new ImportRetryError(
+                `Another run changed the record of article ${articleId}`
+            );
     } // 8 or 9
 
     const categoriesChanged = !sameIds(categoryIds, record?.categoryIds ?? []);
