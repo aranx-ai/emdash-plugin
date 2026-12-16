@@ -284,6 +284,8 @@ async function claimRecovery(
     return guard;
 }
 
+const MISSING_ENTRY = Symbol('missing entry');
+
 // Never release a successor's lock. Even a failed PATCH must save a
 // successful publish, and a no-op or missing entry must release the lock.
 async function withLink<T>(
@@ -292,11 +294,22 @@ async function withLink<T>(
     link: LockedLink,
     run: (record: ArticleRecord) => Promise<T>
 ): Promise<T> {
+    let result: T | undefined;
     try {
-        return await run(link.record);
+        result = await run(link.record);
+        return result;
     } finally {
-        if (!(await store.link(articleId, link.record, link.guard)))
+        // afterDelete removes the link even while an import holds it.
+        // Retrying that import would create the entry the editor deleted.
+        if (result === MISSING_ENTRY) {
+            if (store.conditional && !(await store.link(articleId, link.record, link.guard))) {
+                const current = (await store.getVersioned(articleId))?.record;
+                if (current?.entryId === link.record.entryId &&
+                    current.collection === link.record.collection) throw busy(articleId);
+            }
+        } else if (!(await store.link(articleId, link.record, link.guard))) {
             throw busy(articleId);
+        }
     }
 }
 
@@ -706,7 +719,7 @@ export async function runArticleTask(
         slot.kind === 'linked'
             ? await withLink(store, articleId, slot, save)
             : await save();
-    if (!next) return;
+    if (!next || next === MISSING_ENTRY) return;
     if (
         slot.kind === 'claimed' &&
         !(await store.link(articleId, next.record, slot.revision))
@@ -728,7 +741,7 @@ async function saveArticle(
         collection: string;
         uploadFits: boolean;
     }
-): Promise<{ record: ArticleRecord; task: Task } | undefined> {
+): Promise<{ record: ArticleRecord; task: Task } | typeof MISSING_ENTRY | undefined> {
     const { contentHash, featured, uploadFits } = options;
     const record = slot.kind === 'linked' ? slot.record : null;
     const articleId = article.id;
@@ -843,7 +856,7 @@ async function saveArticle(
         if (!writer.getVersioned)
             throw new Error('The content:publish capability is not granted');
         const current = await writer.getVersioned(collection, record.entryId); // 7
-        if (!current) return;
+        if (!current) return MISSING_ENTRY;
         // A suspended version read may have outlived this run's lease.
         if (slot.kind === 'linked' && isStaleClaim(slot)) throw busy(articleId);
         // Scheduling does not advance the version. EmDash would publish
@@ -868,7 +881,7 @@ async function saveArticle(
             entryVersion = current.item.version + 1;
         } catch (error) {
             // An editor moved the entry to the trash. Keep it there.
-            if (errorCode(error) === 'NOT_FOUND') return;
+            if (errorCode(error) === 'NOT_FOUND') return MISSING_ENTRY;
             throw error;
         }
     } else {

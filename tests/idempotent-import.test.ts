@@ -214,6 +214,11 @@ function makeContext(world: World, control: Control = {}): PluginContext {
         },
         storage: {
             articles: {
+                query: guard('storage.query', ({ where }: { where: { entryId: string } }) => ({
+                    items: [...world.rows].flatMap(([id, stored]) =>
+                        (stored.value as Record<string, unknown>).entryId === where.entryId
+                            ? [{ id, data: stored.value }] : [])
+                })),
                 get: guard(
                     'storage.get',
                     (id: string) => world.rows.get(id)?.value ?? null
@@ -883,6 +888,35 @@ describe('one entry per Aranx article', () => {
         expect(live(world)).toHaveLength(1);
         expect(row(world)).toMatchObject({ entryId: live(world)[0]!.id });
     });
+
+    it.each(['updateIf', 'cas', 'legacy'] as const)(
+        'stops an explicit import after permanent deletion with %s storage',
+        async (storage) => {
+            const world = createWorld();
+            await run(world, 'draft', { storage });
+            await drain(world, { storage });
+            world.article = article({ title: 'Update', updated_at: '2026-12-04T08:00:00Z' });
+            const hold = gate();
+            world.scheduled.set('import', {
+                kind: 'article', articleId: ARTICLE_ID, requestedStatus: 'published'
+            });
+            const pending = tick(world, 'import', {
+                storage, pauseBefore: { call: 'content.getVersioned', ...hold }
+            });
+            await hold.paused;
+            const [entry] = world.entries.splice(0, 1);
+            const afterDelete = plugin.hooks!['content:afterDelete'] as (
+                event: { id: string; permanent: boolean }, ctx: PluginContext
+            ) => Promise<void>;
+            await afterDelete({ id: entry!.id, permanent: true }, makeContext(world, { storage }));
+            hold.open();
+            const result = await Promise.allSettled([pending]);
+            await drain(world, { storage });
+            expect(world.entries).toHaveLength(0);
+            expect(row(world)).toBeUndefined();
+            expect(result[0].status).toBe('fulfilled');
+        }
+    );
 
     it('trashes the unlinked entry when the article is deleted in Aranx', async () => {
         const world = createWorld();
