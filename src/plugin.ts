@@ -133,7 +133,8 @@ const plugin: SandboxedPlugin = {
                 }
                 const elapsedMs = Date.now() - started;
                 if (elapsedMs >= SLOW_TASK_MS) {
-                    ctx.log.warn(`Task ${event.name} took ${elapsedMs} ms`, {
+                    // A cover update can use all ten bridge calls.
+                    console.warn(`Task ${event.name} took ${elapsedMs} ms`, {
                         task: event.name,
                         elapsedMs
                     });

@@ -228,22 +228,13 @@ version as seen and marks the link as in conflict. While the conflict
 lasts, the plugin publishes nothing for Aranx, and every status report
 carries the reason. The next Aranx write to the entry ends the conflict
 and clears the reason. A delayed conflict report is dropped if the link
-moved to another entry or the conflict ended. A status report and a skip
-write the link conditionally, so neither restores an older entry version.
-So do imports. When two imports update the same entry version, the later
-one records both writes. A run that created an entry late restores the
-version of its create on a recovered link that still holds its content.
+moved to another entry or the conflict ended. The plugin locks the article
+before it checks the entry version. If the task that created an entry
+finishes late, it can restore the original version on a recovered link
+that still holds the same content.
 A publish blocked only by a schedule does not flag the link: after the
 editor cancels the schedule, a new publish request can publish the Aranx
 content.
-
-Known limit: two plugin tasks for the same article that overlap by a few
-seconds, such as a feed import and a webhook import in the same cron tick,
-or an import and a publish, can leave the link at an older version than
-the entry. The plugin then treats the entry as edited: it skips Aranx
-updates and publication for that entry and reports the conflict. No
-content is lost. Publish the entry in EmDash. A later release will
-serialize the tasks of one article.
 
 Known limit: after a failed queue call, a lost conditional write, or PATCH
 requests that arrive out of order, the Aranx article page can keep showing
@@ -270,7 +261,15 @@ as failed. One article can also have up to three `article` tasks:
 keep separate names because EmDash replaces the data of a pending task with
 the same name, and a feed task must not replace a publish request.
 
-So the `article` task claims the article before it creates an entry:
+On hosts with conditional storage, imports, publishes and status reports
+take turns on the same article. Each task locks the link before reading
+the entry. It saves the link and releases the lock in one conditional
+write. Another task for that article retries after a minute. A lock expires
+after 60 seconds so a crashed task cannot block the article. Hosts without
+conditional storage still check the entry version and schedule, but cannot
+exclude another task.
+
+For a new entry, the `article` task claims the article before creating it.
 
 1. It writes a claim in the `articles` record with a conditional write that
    succeeds only when the record is absent. Only the run that wrote the
@@ -281,9 +280,9 @@ So the `article` task claims the article before it creates an entry:
    the entry to the trash.
 3. A run that finds a claim younger than 60 seconds fails on purpose. EmDash
    retries it after 1 minute with the same requested status.
-4. A run that finds an older claim looks for the entry of the run that
-   claimed it: the newest entry with the claimed title, created after the
-   claim. It links that entry and does not upload the featured image again.
+4. A run that finds an older claim renews it before it looks for the
+   newest draft with the claimed title created after the original claim.
+   It links that entry and does not upload the featured image again.
    Without one, it clears the claim and fails, so the retry creates the
    entry.
 
@@ -343,8 +342,8 @@ Aranx repository has one for the Clem Around The Corner move:
   heartbeat that Aranx shows as "last seen", and key rotation without an
   approval. Body images stay on `images.aranx.com`, as in WordPress before
   1.4.0. The plugin uses the CDN for the featured image too when reading
-  keys from KV or finding an unexpected link or missing entry would put
-  the upload over the ten-call budget.
+  keys from KV, checking an unexpected or expired link, or locking the
+  link without `updateIf` would put the upload over the ten-call budget.
 
 ## Develop
 

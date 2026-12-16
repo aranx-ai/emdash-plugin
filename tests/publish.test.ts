@@ -218,8 +218,10 @@ describe('publish task', () => {
             }
         } as never);
 
-        // A feed import: no request, so no report.
-        await runPublishTask(ctx, publishTask(null));
+        // Another writer won the lock. Retry before reading the entry.
+        await expect(runPublishTask(ctx, publishTask(null))).rejects.toMatchObject({
+            name: 'ImportRetryError'
+        });
 
         expect(stored()).toEqual(newer);
     });

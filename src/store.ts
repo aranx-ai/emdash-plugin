@@ -178,8 +178,9 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
  * link. The next run looks for that entry before it creates one.
  */
 export interface ArticleClaim {
-    /** ISO time of the claim, from the plugin clock. */
+    /** The recovery search starts at the original claim time. */
     at: string;
+    recovery?: { at: string; creatorRevision: string | null };
     collection: string;
     /** The title that the entry gets. The recovery search matches it. */
     title: string;
@@ -200,6 +201,12 @@ export function toArticleClaim(value: unknown): ArticleClaim | null {
         return null;
     return {
         at: claim.at,
+        ...(isRecord(claim.recovery) && typeof claim.recovery.at === 'string' && {
+            recovery: {
+                at: claim.recovery.at,
+                creatorRevision: stringOrNull(claim.recovery.creatorRevision)
+            }
+        }),
         collection: claim.collection,
         title: claim.title,
         updatedAt: stringOrNull(claim.updatedAt) ?? '',
@@ -208,8 +215,19 @@ export function toArticleClaim(value: unknown): ArticleClaim | null {
     };
 }
 
+// updateIf returns the locked data without its new storage revision.
+// A lock taken that way must check its own unique ID on release.
+export type LinkGuard = string | { lockId: string };
+
+export interface LockedLink {
+    at: string;
+    record: ArticleRecord;
+    guard: LinkGuard;
+}
+
 /** The row of one article with the revision that a conditional write needs. */
 export interface VersionedArticle {
+    lock: { at: string } | null;
     record: ArticleRecord | null;
     claim: ArticleClaim | null;
     revision: string;
@@ -231,20 +249,23 @@ export function articles(ctx: PluginContext) {
         typeof collection.compareAndSet === 'function' &&
         typeof collection.getVersioned === 'function' &&
         typeof collection.compareAndDelete === 'function';
+    const atomic = conditional && typeof collection.updateIf === 'function';
     return {
-        async get(articleId: string): Promise<ArticleRecord | null> {
-            return toArticleRecord(await collection.get(articleId));
-        },
+        conditional,
+        atomic,
         /** 1 call. */
         async getVersioned(articleId: string): Promise<VersionedArticle | null> {
             if (!conditional) {
                 const value = await collection.get(articleId);
                 const record = toArticleRecord(value);
-                return record ? { record, claim: null, revision: '' } : null;
+                return record ? { record, claim: null, lock: null, revision: '' } : null;
             }
             const row = await collection.getVersioned(articleId);
             if (!row) return null;
             return {
+                lock: isRecord(row.value) && typeof row.value.lockId === 'string'
+                    ? { at: stringOrNull(row.value.lockedAt) ?? '' }
+                    : null,
                 record: toArticleRecord(row.value),
                 claim: toArticleClaim(row.value),
                 revision: row.revision
@@ -257,27 +278,47 @@ export function articles(ctx: PluginContext) {
          */
         async claim(
             articleId: string,
-            claim: ArticleClaim,
+            value: ArticleClaim | ArticleRecord,
             revision: string | null = null
         ): Promise<string | null> {
             if (!conditional) return '';
-            const result = await collection.compareAndSet(articleId, revision, {
-                claim
-            });
+            const data = 'entryId' in value
+                ? { ...value, lockId: crypto.randomUUID(), lockedAt: new Date().toISOString() }
+                : { claim: value };
+            const result = await collection.compareAndSet(articleId, revision, data);
             return result.applied ? result.revision : null;
         },
-        /** Replaces the claim with the link record if no other run changed the row. 1 call. */
+        /**
+         * Lock and read an existing link in one call. The entryId guard
+         * excludes create claims. On CAS-only hosts we need the prior read.
+         */
+        async lock(articleId: string): Promise<LockedLink | null> {
+            const lockId = crypto.randomUUID();
+            const at = new Date().toISOString();
+            const result = await collection.updateIf(articleId, {
+                where: { entryId: { gt: '' }, lockId: null },
+                set: { lockId, lockedAt: at }
+            });
+            const record = result.applied ? toArticleRecord(result.data) : null;
+            return record ? { at, record, guard: { lockId } } : null;
+        },
+        /** Save the link and release only this run's claim or lock. */
         async link(
             articleId: string,
             record: ArticleRecord,
-            revision: string
+            guard: LinkGuard
         ): Promise<boolean> {
+            if (typeof guard !== 'string') {
+                return (await collection.updateIf(articleId, {
+                    where: { lockId: guard.lockId },
+                    set: { ...record, lockId: null, lockedAt: null }
+                })).applied;
+            }
             if (!conditional) {
                 await collection.put(articleId, record);
                 return true;
             }
-            return (await collection.compareAndSet(articleId, revision, record))
-                .applied;
+            return (await collection.compareAndSet(articleId, guard, record)).applied;
         },
         /** Deletes the row if no other run changed it. 1 call. */
         async release(articleId: string, revision: string): Promise<boolean> {
@@ -306,9 +347,6 @@ export function articles(ctx: PluginContext) {
             const item = page.items[0];
             const record = item ? toArticleRecord(item.data) : null;
             return item && record ? { articleId: item.id, record } : null;
-        },
-        put(articleId: string, record: ArticleRecord): Promise<void> {
-            return collection.put(articleId, record);
         },
         delete(articleId: string): Promise<boolean> {
             return collection.delete(articleId);

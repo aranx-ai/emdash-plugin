@@ -23,8 +23,8 @@ import type { AranxCategory } from './aranx-api';
  * `_published` from `article.published`. EmDash replaces the data of a
  * pending task with the same name and cannot read it back, so the names stay
  * apart: a feed import must not replace a publish request. The tasks can run
- * one after the other or at the same time. The claim in the `articles` row
- * (see `runArticleTask`) lets only one of them create the entry.
+ * at the same time. The claim or lock in the `articles` row lets only
+ * one task create, update or publish the entry at a time.
  */
 
 export type RequestedStatus = 'published' | 'draft';
@@ -39,9 +39,9 @@ export type Task =
           articleId: string;
           requestedStatus: RequestedStatus | null;
           /**
-           * The scheduler expects a link record, so the run reads the row
-           * first. Otherwise it writes the claim first. A wrong guess costs
-           * one call. Tasks from before 0.2.1 lack it.
+           * The scheduler expects a link, so try to lock and read it in
+           * one call. Otherwise try to claim a new article first. A wrong
+           * guess costs up to two calls. Tasks before 0.2.1 lack this hint.
            */
           linked?: boolean;
       }

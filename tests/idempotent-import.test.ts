@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CronEvent, PluginContext } from 'emdash/plugin';
 import plugin from '../src/plugin';
-import { runArticleTask } from '../src/sync';
+import { runArticleTask, runPublishTask, runReportTask } from '../src/sync';
 
 /**
  * The incidents of 2026-12-02 and 2026-12-03 on clemaroundthecorner.com.
@@ -51,6 +51,7 @@ interface Entry {
     createdAt: string;
     trashed: boolean;
     version?: number;
+    scheduledAt?: string;
 }
 
 interface World {
@@ -82,13 +83,14 @@ const row = (world: World) =>
 
 interface Control {
     calls?: string[];
+    storage?: 'updateIf' | 'cas' | 'legacy';
     kvCredentials?: boolean;
     /** After this call returns, every later call of the run throws. */
     dieAfter?: string;
     /** The run waits before this call until `until` resolves. */
-    pauseBefore?: { call: string; until: Promise<void> };
+    pauseBefore?: { call: string; until: Promise<void>; reached: () => void };
     /** The run waits after this call until `until` resolves. */
-    pauseAfter?: { call: string; until: Promise<void> };
+    pauseAfter?: { call: string; until: Promise<void>; reached: () => void };
 }
 
 let revisions = 0;
@@ -100,16 +102,22 @@ function notFound(): Error {
 
 function makeContext(world: World, control: Control = {}): PluginContext {
     let dead = false;
+    const calls = control.calls ?? [];
+    const count = (name: string) => {
+        calls.push(name);
+        if (calls.length > 10) throw new Error(`Over budget: ${calls.join(', ')}`);
+    };
     let paused = false;
     function guard<A extends unknown[], R>(
         name: string,
         fn: (...args: A) => R | Promise<R>
     ): (...args: A) => Promise<R> {
         return async (...args: A) => {
-            control.calls?.push(name);
+            count(name);
             if (dead) throw new Error(`The run ended before ${name}`);
             if (control.pauseBefore?.call === name && !paused) {
                 paused = true;
+                control.pauseBefore.reached();
                 await control.pauseBefore.until;
             }
             if (dead) throw new Error(`The run ended before ${name}`);
@@ -117,6 +125,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
             if (control.dieAfter === name) dead = true;
             if (control.pauseAfter?.call === name && !paused) {
                 paused = true;
+                control.pauseAfter.reached();
                 await control.pauseAfter.until;
             }
             return result;
@@ -128,6 +137,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
         type: entry.collection,
         slug: null,
         status: entry.status,
+        scheduledAt: entry.scheduledAt,
         locale: 'en',
         data: entry.data,
         createdAt: entry.createdAt,
@@ -141,7 +151,7 @@ function makeContext(world: World, control: Control = {}): PluginContext {
         world.rows.set(id, { value: structuredClone(value), revision });
         return revision;
     };
-    return {
+    const ctx = {
         url: (path: string) => `https://blog.example.com${path}`,
         settings: {
             list: guard('settings.list', () => control.kvCredentials ? [] : [
@@ -191,6 +201,28 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                           }
                         : null;
                 }),
+                // The EmDash trigger rotates the revision, but updateIf returns only data.
+                updateIf: guard(
+                    'storage.updateIf',
+                    (id: string, { where, set }: {
+                        where: Record<string, unknown>;
+                        set: Record<string, unknown>;
+                    }) => {
+                        const stored = world.rows.get(id);
+                        if (!stored) return { applied: false };
+                        const value = stored.value as Record<string, unknown>;
+                        for (const [field, expected] of Object.entries(where)) {
+                            if (typeof expected === 'object' && expected && 'gt' in expected) {
+                                if (!value[field]) return { applied: false };
+                            } else if ((value[field] ?? null) !== expected) {
+                                return { applied: false };
+                            }
+                        }
+                        const data = { ...value, ...set };
+                        write(id, data);
+                        return { applied: true, data: structuredClone(data) };
+                    }
+                ),
                 compareAndSet: guard(
                     'storage.compareAndSet',
                     (id: string, expected: string | null, value: unknown) => {
@@ -268,6 +300,14 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                     return item(entry);
                 }
             ),
+            publish: guard('content.publish', (_collection: string, id: string) => {
+                const entry = find(id);
+                if (!entry) throw notFound();
+                entry.status = 'published';
+                entry.version = (entry.version ?? 1) + 1;
+                return { item: item(entry), _rev: nextRevision() };
+            }),
+            getPublicUrl: guard('content.getPublicUrl', () => '/posts/entry-1'),
             delete: guard('content.delete', (_collection: string, id: string) => {
                 const entry = find(id);
                 if (!entry) throw notFound();
@@ -331,12 +371,19 @@ function makeContext(world: World, control: Control = {}): PluginContext {
                 world.logs.push({ level: 'debug', message, data }),
             info: (message: string, data?: unknown) =>
                 world.logs.push({ level: 'info', message, data }),
-            warn: (message: string, data?: unknown) =>
-                world.logs.push({ level: 'warn', message, data }),
+            warn: (message: string, data?: unknown) => {
+                count('log.warn');
+                world.logs.push({ level: 'warn', message, data });
+            },
             error: (message: string, data?: unknown) =>
                 world.logs.push({ level: 'error', message, data })
         }
-    } as unknown as PluginContext;
+    };
+    if (control.storage && control.storage !== 'updateIf')
+        Object.assign(ctx.storage.articles, { updateIf: undefined });
+    if (control.storage === 'legacy')
+        Object.assign(ctx.storage.articles, { compareAndSet: undefined });
+    return ctx as unknown as PluginContext;
 }
 
 /** One run of an `article` task. */
@@ -357,12 +404,31 @@ function gate() {
     const until = new Promise<void>((resolve) => {
         open = resolve;
     });
-    return { until, open };
+    let reached!: () => void;
+    const paused = new Promise<void>((resolve) => {
+        reached = resolve;
+    });
+    return { until, open, reached, paused };
 }
 
-/** Lets a paused run reach its gate. */
-async function settle() {
-    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+const publishTask = {
+    kind: 'publish',
+    articleId: ARTICLE_ID,
+    collection: 'posts',
+    entryId: 'entry-1',
+    requestedStatus: 'published'
+} as const;
+
+async function nextChange(world: World, version: number) {
+    world.article = article({
+        title: 'The next change',
+        updated_at: '2026-12-05T08:00:00.000Z'
+    });
+    await runArticleTask(makeContext(world), ARTICLE_ID, null, true);
+    expect(world.entries[0]).toMatchObject({
+        version, data: { title: 'The next change' }
+    });
+    expect(row(world)).toMatchObject({ entryVersion: version, conflict: false });
 }
 
 const SECOND = 1000;
@@ -455,15 +521,58 @@ describe('one entry per Aranx article', () => {
         });
     });
 
+    it('allows only one recovery to search for the draft', async () => {
+        const world = createWorld();
+        await expect(run(world, 'draft', { dieAfter: 'content.create' })).rejects.toThrow();
+        at(2 * MINUTE);
+        const hold = gate();
+        const recovery = run(world, null, {
+            pauseBefore: { call: 'content.list', ...hold }
+        });
+        await hold.paused;
+        const calls: string[] = [];
+        await expect(run(world, 'published', { calls })).rejects.toMatchObject({
+            name: 'ImportRetryError'
+        });
+        expect(calls).not.toContain('content.list');
+        hold.open();
+        await recovery;
+        expect(live(world)).toHaveLength(1);
+        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: null });
+    });
+
+    it('keeps the proof of a create that returns during recovery', async () => {
+        const world = createWorld();
+        const late = gate();
+        const creator = run(world, 'draft', {
+            pauseAfter: { call: 'content.create', ...late }
+        });
+        await late.paused;
+        at(2 * MINUTE);
+        const scan = gate();
+        const recovery = run(world, 'draft', {
+            pauseAfter: { call: 'content.list', ...scan }
+        });
+        await scan.paused;
+        late.open();
+        await expect(creator).rejects.toMatchObject({ name: 'ImportRetryError' });
+        scan.open();
+        await expect(recovery).rejects.toMatchObject({ name: 'ImportRetryError' });
+        await run(world, 'draft');
+        expect(live(world)).toHaveLength(1);
+        expect(row(world)).toMatchObject({ entryId: 'entry-1', entryVersion: 1 });
+        await nextChange(world, 2);
+    });
+
     it('lets a run that EmDash gave up on finish without a second entry (2026-12-02)', async () => {
         const world = createWorld();
         const late = gate();
         // EmDash logged this run as failed after create. It keeps running
         // and writes the link a few seconds later.
         const zombie = run(world, 'draft', {
-            pauseAfter: { call: 'content.create', until: late.until }
+            pauseAfter: { call: 'content.create', ...late }
         });
-        await settle();
+        await late.paused;
         expect(world.entries).toHaveLength(1);
 
         at(6 * SECOND);
@@ -482,9 +591,9 @@ describe('one entry per Aranx article', () => {
         const world = createWorld();
         const hold = gate();
         const first = run(world, 'published', {
-            pauseBefore: { call: 'content.create', until: hold.until }
+            pauseBefore: { call: 'content.create', ...hold }
         });
-        await settle();
+        await hold.paused;
 
         at(2 * SECOND);
         await expect(run(world, null)).rejects.toMatchObject({
@@ -505,9 +614,9 @@ describe('one entry per Aranx article', () => {
         const world = createWorld();
         const late = gate();
         const zombie = run(world, 'draft', {
-            pauseAfter: { call: 'content.create', until: late.until }
+            pauseAfter: { call: 'content.create', ...late }
         });
-        await settle();
+        await late.paused;
 
         at(2 * MINUTE);
         await run(world, 'draft');
@@ -530,27 +639,166 @@ describe('one entry per Aranx article', () => {
         expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
     });
 
-    it('counts both writes when two imports update the same version', async () => {
+    it.each([
+        { pause: 'pauseBefore', storage: 'updateIf' },
+        { pause: 'pauseAfter', storage: 'updateIf' },
+        { pause: 'pauseBefore', storage: 'cas' },
+        { pause: 'pauseAfter', storage: 'cas' }
+    ] as const)('serializes a feed and a webhook $pause update with $storage', async ({
+        pause, storage
+    }) => {
         const world = createWorld();
-        await run(world, 'draft');
-        world.article = article({
-            title: 'Changed in Aranx',
-            updated_at: '2026-12-04T08:00:00.000Z'
-        });
+        world.article = article({ images: [] });
+        await run(world, 'draft', { storage });
+        world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
         const hold = gate();
-        // Both runs pass the version check before either writes.
-        const first = run(world, 'draft', {
-            pauseBefore: { call: 'content.update', until: hold.until }
+        const calls: string[] = [];
+        const first = runArticleTask(makeContext(world, {
+            calls, storage, [pause]: { call: 'content.update', ...hold }
+        }), ARTICLE_ID, null, true);
+        await hold.paused;
+        await expect(run(world, 'published', { storage })).rejects.toMatchObject({
+            name: 'ImportRetryError'
         });
-        await settle();
-        await run(world, null);
-        expect(row(world)).toMatchObject({ entryVersion: 2 });
-
+        expect(world.scheduled.has(`report_${ARTICLE_ID}_conflict`)).toBe(false);
         hold.open();
         await first;
+        expect(calls.length).toBeLessThanOrEqual(10);
+        await run(world, 'published', { storage });
+        expect(world.entries[0]?.version).toBe(2);
+        expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
+        expect(world.scheduled.get(`publish_${ARTICLE_ID}`)).toMatchObject({
+            requestedStatus: 'published'
+        });
+        await nextChange(world, 3);
+    });
 
-        expect(row(world)).toMatchObject({ entryVersion: 3, conflict: false });
-        expect(world.entries[0]).toMatchObject({ version: 3 });
+    it.each(['content.getVersioned', 'content.publish'])(
+        'waits for publish paused after %s before importing',
+        async (call) => {
+            const world = createWorld();
+            await run(world, 'draft');
+            const hold = gate();
+            const first = runPublishTask(makeContext(world, {
+                pauseAfter: { call, ...hold }, kvCredentials: true
+            }), publishTask);
+            await hold.paused;
+            world.article = article({
+                title: 'Import after publish', updated_at: '2026-12-04T08:00:00.000Z'
+            });
+            await expect(run(world, null)).rejects.toMatchObject({
+                name: 'ImportRetryError'
+            });
+            hold.open();
+            await first;
+            await run(world, null);
+            expect(row(world)).toMatchObject({ entryVersion: 3, conflict: false });
+            expect(world.entries[0]).toMatchObject({ version: 3, status: 'published' });
+            await nextChange(world, 4);
+        }
+    );
+
+    it.each(['content.update', 'cron.schedule'])(
+        'delays publish and reports during an import paused after %s',
+        async (call) => {
+            const world = createWorld();
+            await run(world, 'draft');
+            world.article = article({
+                ...(call === 'cron.schedule' ? { categories: [] } : { title: 'Body' }),
+                updated_at: '2026-12-04T08:00:00.000Z'
+            });
+            const hold = gate();
+            const first = run(world, null, { pauseAfter: { call, ...hold } });
+            await hold.paused;
+            await expect(runPublishTask(makeContext(world), publishTask))
+                .rejects.toMatchObject({ name: 'ImportRetryError' });
+            await expect(runReportTask(makeContext(world), {
+                kind: 'report', articleId: ARTICLE_ID, gone: false
+            })).rejects.toMatchObject({ name: 'ImportRetryError' });
+            hold.open();
+            await first;
+            await runPublishTask(makeContext(world), publishTask);
+            const version = call === 'cron.schedule' ? 2 : 3;
+            expect(row(world)).toMatchObject({ entryVersion: version, conflict: false });
+            await nextChange(world, version + 1);
+        }
+    );
+
+    it('stops a stale version read before it can undo a newer import', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({ title: 'Older', updated_at: '2026-12-04T01:00:00Z' });
+        const hold = gate();
+        const old = runArticleTask(makeContext(world, {
+            pauseAfter: { call: 'content.getVersioned', ...hold }
+        }), ARTICLE_ID, null, true);
+        await hold.paused;
+        at(2 * MINUTE);
+        world.article = article({ title: 'Newer', updated_at: '2026-12-04T02:00:00Z' });
+        await run(world, null);
+        hold.open();
+        await expect(old).rejects.toMatchObject({ name: 'ImportRetryError' });
+        expect(world.entries[0]).toMatchObject({ version: 2, data: { title: 'Newer' } });
+        await nextChange(world, 3);
+    });
+
+    it('keeps a newer import when the older article fetch returns late', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({ title: 'Older', updated_at: '2026-12-04T01:00:00Z' });
+        const hold = gate();
+        const old = run(world, 'published', { pauseAfter: { call: 'http.fetch', ...hold } });
+        await hold.paused;
+        world.article = article({ title: 'Newer', updated_at: '2026-12-04T02:00:00Z' });
+        await run(world, null);
+        hold.open();
+        await old;
+        expect(world.entries[0]).toMatchObject({ version: 2, data: { title: 'Newer' } });
+        expect(world.scheduled.get(`publish_${ARTICLE_ID}`)).toMatchObject({
+            requestedStatus: 'published'
+        });
+        await nextChange(world, 3);
+    });
+
+    it('does not let a delayed skip replace an update after the lease expires', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.entries[0]!.scheduledAt = '2026-12-08T00:00:00Z';
+        world.article = article({ title: 'Skipped', updated_at: '2026-12-04T01:00:00Z' });
+        const hold = gate();
+        const skip = run(world, null, { pauseAfter: { call: 'cron.schedule', ...hold } });
+        await hold.paused;
+        await expect(run(world, 'draft')).rejects.toMatchObject({ name: 'ImportRetryError' });
+        at(2 * MINUTE);
+        delete world.entries[0]!.scheduledAt;
+        world.article = article({ title: 'Applied', updated_at: '2026-12-04T02:00:00Z' });
+        await run(world, null);
+        hold.open();
+        await expect(skip).rejects.toMatchObject({ name: 'ImportRetryError' });
+        expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
+        await nextChange(world, 3);
+    });
+
+    it('reclaims a crashed update without replacing the link', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({ title: 'New', updated_at: '2026-12-04T01:00:00Z' });
+        await expect(runArticleTask(makeContext(world, {
+            dieAfter: 'storage.updateIf'
+        }), ARTICLE_ID, null, true)).rejects.toThrow();
+        await expect(run(world, null)).rejects.toMatchObject({ name: 'ImportRetryError' });
+        at(MINUTE);
+        await run(world, null);
+        await nextChange(world, 3);
+    });
+
+    it('reads an existing link even without conditional storage or a link hint', async () => {
+        const world = createWorld();
+        await run(world, 'draft', { storage: 'legacy' });
+        world.article = article({ title: 'New', updated_at: '2026-12-04T01:00:00Z' });
+        await run(world, 'draft', { storage: 'legacy' });
+        expect(world.entries).toHaveLength(1);
+        expect(row(world)).toMatchObject({ entryVersion: 2 });
     });
 
     it('trashes the entry of a late run whose claim a later run cleared', async () => {
@@ -558,9 +806,9 @@ describe('one entry per Aranx article', () => {
         const hold = gate();
         // The first run stalls before create and outlives its claim.
         const zombie = run(world, 'draft', {
-            pauseBefore: { call: 'content.create', until: hold.until }
+            pauseBefore: { call: 'content.create', ...hold }
         });
-        await settle();
+        await hold.paused;
 
         at(2 * MINUTE);
         // No entry yet: the run clears the claim and asks for a retry.
@@ -614,8 +862,8 @@ describe('one entry per Aranx article', () => {
 
     it.each([
         { linked: true, kvCredentials: false, expected: 10 },
-        { linked: false, kvCredentials: false, expected: 9 },
-        { linked: true, kvCredentials: true, expected: 9 },
+        { linked: false, kvCredentials: false, expected: 10 },
+        { linked: true, kvCredentials: true, expected: 10 },
         { linked: false, kvCredentials: true, expected: 10 }
     ])('stays within budget with a new cover ($linked, $kvCredentials)', async ({
         linked, kvCredentials, expected
@@ -630,7 +878,9 @@ describe('one entry per Aranx article', () => {
 
         expect(calls).toHaveLength(expected);
         expect(calls.slice(-4)).toEqual([
-            'content.getVersioned', 'content.update', 'storage.compareAndSet', 'cron.schedule'
+            'content.getVersioned', 'content.update',
+            linked && !kvCredentials ? 'storage.updateIf' : 'storage.compareAndSet',
+            'cron.schedule'
         ]);
         expect(world.entries[0]!.data.featured_image).toMatchObject(
             linked && !kvCredentials ? { provider: 'local' } : { src: FEATURED }
@@ -638,7 +888,32 @@ describe('one entry per Aranx article', () => {
         expect(row(world)?.entryVersion).toBe(2);
     });
 
-    it('updates a linked entry without a claim', async () => {
+    it('saves the publish version before a failed report and unlocks for retry', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        const ctx = makeContext(world, { kvCredentials: true });
+        vi.spyOn(ctx.http!, 'fetch').mockRejectedValueOnce(new Error('offline'));
+        await expect(runPublishTask(ctx, publishTask)).rejects.toThrow();
+        expect(row(world)).toMatchObject({ entryVersion: 2 });
+        await runPublishTask(makeContext(world), publishTask);
+        expect(world.entries[0]).toMatchObject({ status: 'published', version: 2 });
+        await nextChange(world, 3);
+    });
+
+    it('counts the warning and report queue on a skipped cover update', async () => {
+        const world = createWorld();
+        world.article = article({ images: [] });
+        await run(world, 'draft');
+        world.entries[0]!.version = 2;
+        world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
+        const calls: string[] = [];
+        await runArticleTask(makeContext(world, { calls }), ARTICLE_ID, null, true);
+        expect(calls).toHaveLength(10);
+        expect(row(world)).toMatchObject({ conflict: true, entryVersion: 1 });
+        expect(world.entries[0]?.data.featured_image).toBeUndefined();
+    });
+
+    it('updates a linked entry without creating a second entry', async () => {
         const world = createWorld();
         await run(world, 'draft');
         world.article = article({
@@ -667,6 +942,34 @@ describe('task failure log', () => {
 
     it('gives a task 25 s, not the 5 s default (2026-12-09)', () => {
         expect(hook.timeout).toBe(25_000);
+    });
+
+    it('finishes a slow cover update without an eleventh bridge call', async () => {
+        const world = createWorld();
+        world.article = article({ images: [] });
+        await run(world, 'draft');
+        world.article = article({ updated_at: '2026-12-04T08:00:00.000Z' });
+        const hold = gate();
+        const calls: string[] = [];
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const task = cron({
+                name: `article_${ARTICLE_ID}`,
+                data: { kind: 'article', articleId: ARTICLE_ID, linked: true },
+                scheduledAt: new Date().toISOString()
+            }, makeContext(world, {
+                calls, pauseBefore: { call: 'media.upload', ...hold }
+            }));
+            await hold.paused;
+            at(21 * SECOND);
+            hold.open();
+            await task;
+            expect(calls).toHaveLength(10);
+            expect(row(world)?.entryVersion).toBe(2);
+            expect(warn).toHaveBeenCalledOnce();
+        } finally {
+            warn.mockRestore();
+        }
     });
 
     it('logs the error message and stack of a failed task', async () => {

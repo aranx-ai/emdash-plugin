@@ -27,6 +27,8 @@ import {
     writeFeedState,
     type ArticleClaim,
     type ArticleRecord,
+    type LockedLink,
+    type VersionedArticle,
     type ReportedState
 } from './store';
 import { scheduleTask, type RequestedStatus, type Task } from './tasks';
@@ -226,7 +228,7 @@ export class ImportRetryError extends Error {
     }
 }
 
-export function isStaleClaim(claim: ArticleClaim, now = Date.now()): boolean {
+export function isStaleClaim(claim: { at: string }, now = Date.now()): boolean {
     const at = Date.parse(claim.at);
     return !Number.isFinite(at) || now - at >= CLAIM_STALE_MS;
 }
@@ -234,48 +236,106 @@ export function isStaleClaim(claim: ArticleClaim, now = Date.now()): boolean {
 type ArticleStore = ReturnType<typeof articles>;
 
 type Slot =
-    /** This run wrote the claim. Only this run creates the entry. */
     | { kind: 'claimed'; revision: string }
-    /** `revision` guards a write based on `record`, such as a skip. */
-    | { kind: 'linked'; record: ArticleRecord; revision: string }
-    /** Another run wrote the claim and has not linked an entry yet. */
+    | ({ kind: 'linked'; singleCall: boolean } & LockedLink)
     | { kind: 'claim'; claim: ArticleClaim; revision: string };
 
+function busy(articleId: string): ImportRetryError {
+    return new ImportRetryError(`Another run holds article ${articleId}`);
+}
+
+async function lockRow(
+    store: ArticleStore,
+    articleId: string,
+    row: VersionedArticle
+): Promise<LockedLink & { guard: string }> {
+    if (row.lock && !isStaleClaim(row.lock)) throw busy(articleId);
+    if (!row.record) throw busy(articleId);
+    const at = new Date().toISOString();
+    const guard = await store.claim(articleId, row.record, row.revision);
+    if (guard === null) throw busy(articleId);
+    return { at, record: row.record, guard };
+}
+
+// Claim the recovery before looking for a draft. Keep the original time
+// for the search, even if a recovery itself needs to be retried.
+async function claimRecovery(
+    store: ArticleStore,
+    articleId: string,
+    claim: ArticleClaim,
+    revision: string,
+    deleting = false
+): Promise<string> {
+    if (!isStaleClaim(claim.recovery ?? claim)) throw busy(articleId);
+    const guard = await store.claim(
+        articleId,
+        {
+            ...claim,
+            recovery: {
+                at: new Date().toISOString(),
+                creatorRevision: deleting
+                    ? null
+                    : (claim.recovery?.creatorRevision ?? revision)
+            }
+        },
+        revision
+    );
+    if (guard === null) throw busy(articleId);
+    return guard;
+}
+
+// Never release a successor's lock. Even a failed PATCH must save a
+// successful publish, and a no-op or missing entry must release the lock.
+async function withLink<T>(
+    store: ArticleStore,
+    articleId: string,
+    link: LockedLink,
+    run: (record: ArticleRecord) => Promise<T>
+): Promise<T> {
+    try {
+        return await run(link.record);
+    } finally {
+        if (!(await store.link(articleId, link.record, link.guard)))
+            throw busy(articleId);
+    }
+}
+
 /**
- * Reads the article row, and claims it when it is empty. A run that
- * expects a link reads first. Other runs try the claim first, because a new
- * article needs it. 1 call, or 2 when the guess is wrong.
+ * The common create and update paths take one call. A wrong hint or an
+ * expired lock takes up to three. With KV credentials, always read first
+ * to cap this step at two. Never guess "new" without conditional storage.
  */
 async function openSlot(
     store: ArticleStore,
     articleId: string,
     claim: ArticleClaim,
-    readFirst: boolean
+    linked: boolean,
+    oneConfigCall: boolean
 ): Promise<Slot> {
-    if (!readFirst) {
+    const tryCreate = !linked && oneConfigCall && store.conditional;
+    if (tryCreate) {
         const revision = await store.claim(articleId, claim);
         if (revision !== null) return { kind: 'claimed', revision };
+    } else if (linked && oneConfigCall && store.atomic) {
+        const link = await store.lock(articleId);
+        if (link) return { kind: 'linked', ...link, singleCall: true };
     }
     const row = await store.getVersioned(articleId);
-    if (row?.record)
-        return { kind: 'linked', record: row.record, revision: row.revision };
-    if (row?.claim)
-        return { kind: 'claim', claim: row.claim, revision: row.revision };
-    if (row && !readFirst) {
-        // Clear a malformed row. Retrying leaves the full budget for create.
-        await store.release(articleId, row.revision);
-    } else if (readFirst) {
-        // No row, or a row that is neither a link nor a claim.
-        const revision = await store.claim(
-            articleId,
-            claim,
-            row?.revision ?? null
-        );
+    if (row?.record) {
+        const link = await lockRow(store, articleId, row);
+        return { kind: 'linked', ...link, singleCall: false };
+    }
+    if (row?.claim) {
+        const revision = await claimRecovery(store, articleId, row.claim, row.revision);
+        return { kind: 'claim', claim: row.claim, revision };
+    }
+    if (tryCreate) {
+        if (row) await store.release(articleId, row.revision);
+    } else {
+        const revision = await store.claim(articleId, claim, row?.revision ?? null);
         if (revision !== null) return { kind: 'claimed', revision };
     }
-    throw new ImportRetryError(
-        `Another run changed the record of article ${articleId}`
-    );
+    throw busy(articleId);
 }
 
 async function readFields(
@@ -321,7 +381,7 @@ function ignoreNotFound(error: unknown): void {
     if (errorCode(error) !== 'NOT_FOUND') throw error;
 }
 
-/** The article is in the Aranx trash or deleted. Worst case: 5 calls. */
+/** The article is in the Aranx trash or deleted. Worst case: 6 calls. */
 async function removeArticle(
     ctx: PluginContext,
     store: ArticleStore,
@@ -331,24 +391,24 @@ async function removeArticle(
     const row = await store.getVersioned(articleId); // 1
     if (!row || !writer?.delete) return;
     if (row.record) {
-        // Move the copy to the EmDash trash.
+        const link = await lockRow(store, articleId, row);
         await writer
-            .delete(row.record.collection, row.record.entryId)
-            .catch(ignoreNotFound); // 2
-        await store.delete(articleId); // 3
+            .delete(link.record.collection, link.record.entryId)
+            .catch(ignoreNotFound);
+        if (!(await store.release(articleId, link.guard))) throw busy(articleId);
         return;
     }
-    if (row.claim && isStaleClaim(row.claim)) {
-        const fields = await readFields(ctx, row.claim.collection); // 2
-        const orphan = await findClaimedEntry(ctx, row.claim, fields); // 3
+    let revision = row.revision;
+    if (row.claim) {
+        revision = await claimRecovery(store, articleId, row.claim, revision, true);
+        const fields = await readFields(ctx, row.claim.collection); // 3
+        const orphan = await findClaimedEntry(ctx, row.claim, fields); // 4
         if (orphan)
             await writer
                 .delete(row.claim.collection, orphan.id)
-                .catch(ignoreNotFound); // 4
+                .catch(ignoreNotFound); // 5
     }
-    // A live run that holds the claim trashes its entry when its link
-    // write fails.
-    await store.release(articleId, row.revision); // 5
+    if (!(await store.release(articleId, revision))) throw busy(articleId);
 }
 
 /**
@@ -433,16 +493,16 @@ async function recoverClaim(
                   requestedStatus
               }
     ); // 4
-    ctx.log.warn('Linked the entry of an Aranx import that failed', {
-        articleId: article.id,
-        entryId: orphan.id,
-        claimedAt: claim.at
-    }); // 5
     if (!current) {
         throw new ImportRetryError(
             `Linked entry ${orphan.id} to article ${article.id}. The retry checks the newer Aranx content.`
         );
     }
+    ctx.log.warn('Linked the entry of an Aranx import that failed', {
+        articleId: article.id,
+        entryId: orphan.id,
+        claimedAt: claim.at
+    }); // 5
 }
 
 /**
@@ -457,9 +517,20 @@ async function dropLostEntry(
     ctx: PluginContext,
     store: ArticleStore,
     articleId: string,
-    created: ArticleRecord
+    created: ArticleRecord,
+    creatorRevision: string
 ): Promise<void> {
     const row = await store.getVersioned(articleId); // 1
+    if (row?.claim?.recovery?.creatorRevision === creatorRevision) {
+        // Recovery is still searching. Only the original creator can
+        // supply the exact ID and version. Leave the queue work for retry.
+        await store.link(
+            articleId,
+            { ...created, categoryIds: [], aranxUpdatedAt: '' },
+            row.revision
+        );
+        throw busy(articleId);
+    }
     const linked = row?.record;
     if (linked?.entryId === created.entryId) {
         if (
@@ -468,6 +539,7 @@ async function dropLostEntry(
             linked.collection === created.collection &&
             linked.contentHash === created.contentHash
         ) {
+            if (row!.lock) return;
             await store.link(
                 articleId,
                 { ...linked, entryVersion: created.entryVersion },
@@ -521,8 +593,6 @@ async function skipConflict(
     ctx: PluginContext,
     articleId: string,
     record: ArticleRecord,
-    /** The row revision that `record` was read at. */
-    revision: string,
     item: ContentItem,
     skip: Skip
 ): Promise<void> {
@@ -543,7 +613,8 @@ async function skipConflict(
             !matchesWrite(record, item)
     };
     if (skip.action === 'publish' && skip.requested) {
-        await reportEntry(ctx, articleId, item, kept, CONFLICT_ERROR);
+        record.conflict = kept.conflict;
+        await reportEntry(ctx, articleId, item, record, CONFLICT_ERROR);
         return;
     }
     if (skip.action === 'update') {
@@ -555,30 +626,12 @@ async function skipConflict(
             gone: false,
             conflictEntryId: record.entryId
         });
+        kept.aranxUpdatedAt = skip.aranxUpdatedAt;
+        kept.contentHash = skip.contentHash;
     }
-    // A conditional write: another task may have written a newer entry
-    // version since `record` was read, and this snapshot must not restore
-    // the older one.
-    const saved = await articles(ctx).link(
-        articleId,
-        withActivity(
-            skip.action === 'update'
-                ? {
-                      ...kept,
-                      aranxUpdatedAt: skip.aranxUpdatedAt,
-                      contentHash: skip.contentHash
-                  }
-                : kept,
-            { direction: 'in', kind: 'conflict', status: null, error: null }
-        ),
-        revision
-    );
-    // The retry compares against the newer link. A skipped publish needs no
-    // retry: the task that wrote the newer link queued its own publish.
-    if (!saved && skip.action === 'update')
-        throw new ImportRetryError(
-            `Another run changed the record of article ${articleId}`
-        );
+    Object.assign(record, withActivity(kept, {
+        direction: 'in', kind: 'conflict', status: null, error: null
+    }));
 }
 
 /**
@@ -604,18 +657,18 @@ export async function runArticleTask(
     const config = await readConfig(ctx); // 1
     const article = await getArticle(ctx, apiConfig(config), articleId); // 2
     const store = articles(ctx);
-    const writer = ctx.content;
-    if (!writer?.create || !writer.update || !writer.delete) {
-        throw new Error('The content:write capability is not granted');
-    }
-
     if (!article) {
-        await removeArticle(ctx, store, articleId); // 3 to 7
+        if (!ctx.content?.delete)
+            throw new Error('The content:write capability is not granted');
+        await removeArticle(ctx, store, articleId); // up to 9
         return;
     }
 
+    if (article.id !== articleId)
+        throw new Error('Aranx returned a different article');
     const featured = featuredImageOf(article);
     const contentHash = await hashArticle(article);
+    const oneConfigCall = config.storage === 'settings' && !!config.webhookSecret;
     const slot = await openSlot(
         store,
         articleId,
@@ -627,14 +680,10 @@ export async function runArticleTask(
             contentHash,
             featuredUrl: featured?.url ?? null
         },
-        linked
-    ); // 3
+        linked,
+        oneConfigCall
+    ); // 3 to 5
     if (slot.kind === 'claim') {
-        if (!isStaleClaim(slot.claim)) {
-            throw new ImportRetryError(
-                `Another run is importing article ${articleId} since ${slot.claim.at}`
-            );
-        }
         await recoverClaim(
             ctx,
             store,
@@ -642,14 +691,58 @@ export async function runArticleTask(
             contentHash,
             slot,
             requestedStatus
-        ); // 4 to 8
+        ); // up to 10
         return;
     }
-    const record = slot.kind === 'linked' ? slot.record : null;
+    const save = () =>
+        saveArticle(ctx, article, requestedStatus, slot, {
+            contentHash,
+            featured,
+            collection: config.collection,
+            uploadFits:
+                oneConfigCall && (slot.kind === 'linked' ? slot.singleCall : !linked)
+        });
+    const next =
+        slot.kind === 'linked'
+            ? await withLink(store, articleId, slot, save)
+            : await save();
+    if (!next) return;
+    if (
+        slot.kind === 'claimed' &&
+        !(await store.link(articleId, next.record, slot.revision))
+    ) {
+        await dropLostEntry(ctx, store, articleId, next.record, slot.revision);
+        return;
+    }
+    await scheduleTask(ctx, next.task);
+}
 
+async function saveArticle(
+    ctx: PluginContext,
+    article: AranxArticle,
+    requestedStatus: RequestedStatus | null,
+    slot: Exclude<Slot, { kind: 'claim' }>,
+    options: {
+        contentHash: string;
+        featured: AranxImage | null;
+        collection: string;
+        uploadFits: boolean;
+    }
+): Promise<{ record: ArticleRecord; task: Task } | undefined> {
+    const { contentHash, featured, uploadFits } = options;
+    const record = slot.kind === 'linked' ? slot.record : null;
+    const articleId = article.id;
+    const writer = ctx.content;
+    if (!writer?.create || !writer.update)
+        throw new Error('The content:write capability is not granted');
     const categoryIds = article.categories.map((category) => category.id);
-    if (record && record.aranxUpdatedAt === article.updatedAt) {
-        // Nothing changed. A repeated `article.published` may still ask to publish.
+    if (
+        record &&
+        (record.aranxUpdatedAt === article.updatedAt ||
+            Date.parse(record.aranxUpdatedAt) > Date.parse(article.updatedAt))
+    ) {
+        // The fetch predates the lock. A newer import may have finished
+        // since then. Keep a repeated publish request without reverting it.
         if (requestedStatus) {
             await scheduleTask(ctx, {
                 kind: 'publish',
@@ -681,7 +774,7 @@ export async function runArticleTask(
                 categories: article.categories,
                 requestedStatus,
                 termsOnly: true
-            }); // 4
+            }); // up to 6
         } else if (requestedStatus) {
             await scheduleTask(ctx, {
                 kind: 'publish',
@@ -689,57 +782,37 @@ export async function runArticleTask(
                 entryId: record.entryId,
                 collection: record.collection,
                 requestedStatus
-            }); // 4
+            }); // up to 6
         }
         const baseline =
             record.adopted && writer.getVersioned
                 ? await writer.getVersioned(record.collection, record.entryId)
-                : null; // 5
-        // Conditional: a publish may have saved a newer entry version since
-        // this run read the link. The retry starts from the newer link.
-        const saved = await store.link(
-            articleId,
-            {
-                ...record,
-                aranxUpdatedAt: article.updatedAt,
-                contentHash,
-                categoryIds,
-                title: article.title,
-                ...(record.adopted && {
-                    entryVersion: initialVersion(baseline?.item),
-                    featuredUrl: featured?.url ?? null,
-                    adopted: false
-                })
-            },
-            slot.kind === 'linked' ? slot.revision : ''
-        ); // 5 or 6
-        if (!saved)
-            throw new ImportRetryError(
-                `Another run changed the record of article ${articleId}`
-            );
+                : null; // up to 7
+        Object.assign(record, {
+            aranxUpdatedAt: article.updatedAt,
+            contentHash,
+            categoryIds,
+            title: article.title,
+            ...(record.adopted && {
+                entryVersion: initialVersion(baseline?.item),
+                featuredUrl: featured?.url ?? null,
+                adopted: false
+            })
+        });
         return;
     }
 
-    const collection = record?.collection ?? config.collection;
-    let fields: FieldMap;
-    let featuredImage = record?.featuredImage ?? null;
-    try {
-        fields = await readFields(ctx, collection); // 4
-        if (fields.image && featured && featured.url !== record?.featuredUrl) {
-            // KV credentials and a wrong link hint each cost one extra call.
-            const canUpload =
-                config.storage === 'settings' &&
-                !!config.webhookSecret &&
-                linked === !!record &&
-                (!record || record.entryVersion !== null);
-            featuredImage = await featuredImageValue(ctx, featured, canUpload); // 5, 6
-        }
-    } catch (error) {
-        // No entry exists yet, so the retry may create it without waiting
-        // for the claim to go stale.
+    const collection = record?.collection ?? options.collection;
+    const fields = await readFields(ctx, collection).catch(async (error) => {
         if (slot.kind === 'claimed')
-            await store.release(articleId, slot.revision).catch(() => false);
+            await articles(ctx).release(articleId, slot.revision).catch(() => false);
         throw error;
+    });
+    let featuredImage = record?.featuredImage ?? null;
+    if (fields.image && featured && featured.url !== record?.featuredUrl) {
+        featuredImage = await featuredImageValue(
+            ctx, featured, uploadFits && (!record || record.entryVersion !== null)
+        );
     }
 
     const imageSizes = new Map<string, ImageSize>(
@@ -771,13 +844,15 @@ export async function runArticleTask(
             throw new Error('The content:publish capability is not granted');
         const current = await writer.getVersioned(collection, record.entryId); // 7
         if (!current) return;
+        // A suspended version read may have outlived this run's lease.
+        if (slot.kind === 'linked' && isStaleClaim(slot)) throw busy(articleId);
         // Scheduling does not advance the version. EmDash would publish
         // the Aranx write at the editor's scheduled time.
         if (
             !matchesWrite(record, current.item) ||
             current.item.scheduledAt != null
         ) {
-            await skipConflict(ctx, articleId, record, slot.revision, current.item, {
+            await skipConflict(ctx, articleId, record, current.item, {
                 action: 'update',
                 aranxUpdatedAt: article.updatedAt,
                 contentHash
@@ -827,63 +902,15 @@ export async function runArticleTask(
             error: null
         }
     );
-    if (slot.kind === 'claimed') {
-        if (!(await store.link(articleId, next, slot.revision))) {
-            await dropLostEntry(ctx, store, articleId, next); // 9, 10
-            return;
-        }
-    } else if (
-        slot.kind === 'linked' &&
-        !(await store.link(articleId, next, slot.revision))
-    ) {
-        // Another task wrote the link after this run read it, for example a
-        // second import of the same article or a publish. If it advanced the
-        // entry once from the same version, both writes reached the entry,
-        // so the entry is one version further. Anything else retries, and
-        // the retry checks the newer link.
-        const row = await store.getVersioned(articleId); // 9
-        const latest = row?.record;
-        if (
-            !row ||
-            !latest ||
-            latest.entryId !== entryId ||
-            entryVersion === null ||
-            latest.entryVersion !== entryVersion ||
-            !(await store.link(
-                articleId,
-                {
-                    ...next,
-                    entryVersion: entryVersion + 1,
-                    reported: latest.reported
-                },
-                row.revision
-            )) // 10
-        )
-            throw new ImportRetryError(
-                `Another run changed the record of article ${articleId}`
-            );
-    } // 8 or 9
-
     const categoriesChanged = !sameIds(categoryIds, record?.categoryIds ?? []);
-    await scheduleTask(
-        ctx,
-        categoriesChanged
-            ? {
-                  kind: 'terms',
-                  articleId,
-                  entryId,
-                  collection,
-                  categories: article.categories,
-                  requestedStatus
-              }
-            : {
-                  kind: 'publish',
-                  articleId,
-                  entryId,
-                  collection,
-                  requestedStatus
-              }
-    ); // 9 or 10
+    if (record) Object.assign(record, next);
+    const target = { articleId, entryId, collection, requestedStatus };
+    return {
+        record: next,
+        task: categoriesChanged
+            ? { ...target, kind: 'terms', categories: article.categories }
+            : { ...target, kind: 'publish' }
+    };
 }
 
 /**
@@ -984,33 +1011,39 @@ export async function runTermsTask(
 /**
  * Step 3. Publishes when Aranx asks, or when the entry is live and has new
  * changes. A `draft` request never takes a live entry down. Then reports the
- * state. Worst case: 10 calls.
+ * state. At most 10 calls: read, lock, version check, publish, persist
+ * version or log refusal, config (up to two), public URL, PATCH, unlock.
  */
 export async function runPublishTask(
     ctx: PluginContext,
     task: Extract<Task, { kind: 'publish' }>
 ): Promise<void> {
+    const store = articles(ctx);
+    const row = await store.getVersioned(task.articleId);
+    if (!row?.record) return;
+    const link = await lockRow(store, task.articleId, row);
+    await withLink(store, task.articleId, link, () =>
+        publishEntry(ctx, task, link)
+    );
+}
+
+async function publishEntry(
+    ctx: PluginContext,
+    task: Extract<Task, { kind: 'publish' }>,
+    link: LockedLink & { guard: string }
+): Promise<void> {
+    const { record } = link;
+    if (record.entryId !== task.entryId || record.collection !== task.collection)
+        return;
     const publisher = ctx.content;
-    if (!publisher?.getVersioned || !publisher.publish) {
+    if (!publisher?.getVersioned || !publisher.publish)
         throw new Error('The content:publish capability is not granted');
-    }
-    const versioned = await publisher.getVersioned(
-        task.collection,
-        task.entryId
-    ); // 1
+    const versioned = await publisher.getVersioned(task.collection, task.entryId);
     if (!versioned) {
-        await reportEntry(ctx, task.articleId, null);
+        await reportEntry(ctx, task.articleId, null, record);
         return;
     }
-    const store = articles(ctx);
-    const row = await store.getVersioned(task.articleId); // 2
-    const record = row?.record;
-    if (
-        !row ||
-        !record ||
-        record.entryId !== task.entryId ||
-        record.collection !== task.collection
-    ) return;
+    if (isStaleClaim(link)) throw busy(task.articleId);
     let item = versioned.item;
     const live = item.status === 'published';
     const hasChanges =
@@ -1031,10 +1064,10 @@ export async function runPublishTask(
     // (scheduling does not advance the version), and keep telling Aranx
     // about an earlier skip until the plugin writes the entry again.
     const keep = () =>
-        skipConflict(ctx, task.articleId, record, row.revision, item, {
+        skipConflict(ctx, task.articleId, record, item, {
             action: 'publish',
             requested: task.requestedStatus !== null
-        }); // 3 to 8
+        }); // 4 to 8
     // While a conflict lasts the entry holds the editor's content, not the
     // Aranx version, so nothing publishes it on Aranx's behalf.
     if (record.conflict && (shouldPublish || task.requestedStatus !== null)) {
@@ -1052,7 +1085,7 @@ export async function runPublishTask(
                 await publisher.publish(task.collection, task.entryId, {
                     _rev: versioned._rev
                 })
-            ).item; // 3
+            ).item; // 4
         } catch (error) {
             // A site plugin refused the publish through `content:beforePublish`,
             // for example because the entry has no category. A retry gets the
@@ -1063,17 +1096,20 @@ export async function runPublishTask(
             ctx.log.warn('The site refused to publish the Aranx article', {
                 articleId: task.articleId,
                 reason
-            }); // 4
+            }); // 5
             publishError = toPublishError(reason);
         }
         if (typeof publishError !== 'string') {
             // Publish advances the version even when the report is unchanged.
             // Its readback can already include another save. Trust one step only.
             record.entryVersion = publishedVersion;
-            await store.put(task.articleId, record); // 4
+            // Keep the lock, but persist the version before a slow or failed PATCH.
+            const guard = await articles(ctx).claim(task.articleId, record, link.guard);
+            if (guard === null) throw busy(task.articleId);
+            link.guard = guard;
         }
     }
-    await reportEntry(ctx, task.articleId, item, record, publishError); // 5 to 10
+    await reportEntry(ctx, task.articleId, item, record, publishError); // up to 9
 }
 
 /** Reports the entry state after an editor changes it. Worst case: 8 calls. */
@@ -1081,22 +1117,24 @@ export async function runReportTask(
     ctx: PluginContext,
     task: Extract<Task, { kind: 'report' }>
 ): Promise<void> {
-    if (task.gone) {
-        await reportEntry(ctx, task.articleId, null);
+    const store = articles(ctx);
+    const row = await store.getVersioned(task.articleId);
+    if (!row?.record) {
+        if (task.gone && !row) await reportEntry(ctx, task.articleId, null);
         return;
     }
-    const record = await articles(ctx).get(task.articleId); // 1
-    if (!record) return;
-    // A delayed conflict report must not reach a replacement entry or
-    // repeat a conflict that a later write resolved.
-    if (
-        task.conflictEntryId &&
-        (!record.conflict || record.entryId !== task.conflictEntryId)
-    )
-        return;
-    const item =
-        (await ctx.content?.get(record.collection, record.entryId)) ?? null; // 2
-    await reportEntry(ctx, task.articleId, item, record);
+    if (task.gone) return; // A new link replaced the deleted entry.
+    const link = await lockRow(store, task.articleId, row);
+    await withLink(store, task.articleId, link, async (record) => {
+        if (
+            task.conflictEntryId &&
+            (!record.conflict || record.entryId !== task.conflictEntryId)
+        )
+            return;
+        const item =
+            (await ctx.content?.get(record.collection, record.entryId)) ?? null;
+        await reportEntry(ctx, task.articleId, item, record);
+    });
 }
 
 const MAX_PUBLISH_ERROR_LENGTH = 1000;
@@ -1159,18 +1197,16 @@ export function buildReport(
  * Sends `PATCH /articles/{id}` when the state differs from the last report,
  * and after every refusal. `rejection` is the refusal reason of a publish
  * task, `null` to clear an earlier one, or `undefined` to keep it. Worst
- * case: 7 calls.
+ * case: 4 calls. The caller saves the result while releasing the lock.
  */
 async function reportEntry(
     ctx: PluginContext,
     articleId: string,
     item: ContentItem | null,
-    knownRecord?: ArticleRecord,
+    record?: ArticleRecord,
     rejection?: string | null
 ): Promise<void> {
-    const store = articles(ctx);
-    const config = await readConfig(ctx); // 1
-    const record = knownRecord ?? (await store.get(articleId)); // 2
+    const config = await readConfig(ctx); // 1 or 2
     // An ordinary report while a conflict lasts would clear the reason in
     // Aranx, which clears it itself on a published or scheduled status.
     if (rejection === undefined && record?.conflict) rejection = CONFLICT_ERROR;
@@ -1223,44 +1259,14 @@ async function reportEntry(
         throw error;
     }
     if (!record) return;
-    // The PATCH can take seconds. Another task may have written a new entry
-    // version meanwhile, so merge the report into the current row instead of
-    // writing back the copy read before the PATCH. A lost race throws, and
-    // the retry reports again.
-    const row = await store.getVersioned(articleId); // 5
-    const latest = row?.record;
-    if (!latest || latest.entryId !== record.entryId) return;
-    const saved = await store.link(
-        articleId,
-        withActivity(
-            {
-                ...latest,
-                reported: state,
-                // A skipped publish reports with a flagged copy. Keep the
-                // flag if the link still points at the same entry version.
-                conflict:
-                    latest.conflict ||
-                    (record.conflict &&
-                        latest.entryVersion === record.entryVersion)
-            },
-            {
-                direction: 'out',
-                kind:
-                    rejection === CONFLICT_ERROR
-                        ? 'conflict'
-                        : refused
-                          ? 'refused'
-                          : 'reported',
-                status: state.status,
-                error: refused ? state.publishError : null
-            }
-        ),
-        row.revision
-    ); // 6
-    if (!saved)
-        throw new Error(
-            `The record of article ${articleId} changed during the report`
-        );
+    Object.assign(record, withActivity({ ...record, reported: state }, {
+        direction: 'out',
+        kind: rejection === CONFLICT_ERROR
+            ? 'conflict'
+            : refused ? 'refused' : 'reported',
+        status: state.status,
+        error: refused ? state.publishError : null
+    }));
 }
 
 /** Aranx refused the API key: revoked, or replaced by another connection. */
