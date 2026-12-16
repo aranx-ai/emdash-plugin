@@ -20,6 +20,7 @@ import {
 } from './portable-text';
 import {
     articles,
+    MAX_ENTRY_WRITES,
     readCategoryTerms,
     readFeedState,
     writeCategoryTerms,
@@ -852,6 +853,7 @@ export async function runArticleTask(
         if (
             !row ||
             !latest ||
+            latest.collection !== collection ||
             latest.entryId !== entryId ||
             entryVersion === null ||
             latest.entryVersion !== entryVersion ||
@@ -860,7 +862,12 @@ export async function runArticleTask(
                 {
                     ...next,
                     entryVersion: entryVersion + 1,
-                    reported: latest.reported
+                    reported: latest.reported,
+                    // Only the first write is ours. Link order can differ
+                    // from the order of the entry writes.
+                    writes: [next.writes[0]!, ...latest.writes]
+                        .sort((a, b) => b.at.localeCompare(a.at))
+                        .slice(0, MAX_ENTRY_WRITES)
                 },
                 row.revision
             )) // 10
