@@ -265,7 +265,7 @@ On hosts with conditional storage, imports, publishes and status reports
 take turns on the same article. Each task locks the link before reading
 the entry. It saves the link and releases the lock in one conditional
 write. Another task for that article retries after a minute. A lock expires
-after 60 seconds so a crashed task cannot block the article. Hosts without
+after five minutes. A version check expires after 60 seconds. Hosts without
 conditional storage still check the entry version and schedule, but cannot
 exclude another task.
 
@@ -318,6 +318,10 @@ Aranx repository has one for the Clem Around The Corner move:
 
 ## Limitations
 
+- A write that outlasts the five-minute lock can overlap another task.
+  If a task crashes or loses its lock after EmDash saves the entry but
+  before the plugin records the new version, later imports can flag a
+  conflict. The plugin cannot tell who made the intervening save.
 - EmDash makes the slug from the title. The plugin cannot set it.
 - SEO title and description are set when the entry is created. The EmDash
   1.4 sandbox rejects `seo` on update, so later changes do not update them.

@@ -795,7 +795,7 @@ describe('one entry per Aranx article', () => {
             pauseAfter: { call: 'content.getVersioned', ...hold }
         }), ARTICLE_ID, null, true);
         await hold.paused;
-        at(2 * MINUTE);
+        at(5 * MINUTE);
         world.article = article({ title: 'Newer', updated_at: '2026-12-04T02:00:00Z' });
         await run(world, null);
         hold.open();
@@ -831,7 +831,7 @@ describe('one entry per Aranx article', () => {
         const skip = run(world, null, { pauseAfter: { call: 'cron.schedule', ...hold } });
         await hold.paused;
         await expect(run(world, 'draft')).rejects.toMatchObject({ name: 'ImportRetryError' });
-        at(2 * MINUTE);
+        at(5 * MINUTE);
         delete world.entries[0]!.scheduledAt;
         world.article = article({ title: 'Applied', updated_at: '2026-12-04T02:00:00Z' });
         await run(world, null);
@@ -849,9 +849,115 @@ describe('one entry per Aranx article', () => {
             dieAfter: 'storage.updateIf'
         }), ARTICLE_ID, null, true)).rejects.toThrow();
         await expect(run(world, null)).rejects.toMatchObject({ name: 'ImportRetryError' });
-        at(MINUTE);
+        at(5 * MINUTE);
         await run(world, null);
         await nextChange(world, 3);
+    });
+
+    it('keeps the lock while a successful publish takes two minutes to return', async () => {
+        const world = createWorld();
+        await run(world, 'published');
+        const hold = gate();
+        const publish = runPublishTask(makeContext(world, {
+            pauseAfter: { call: 'content.publish', ...hold }
+        }), publishTask);
+        await hold.paused;
+        at(2 * MINUTE);
+        await expect(run(world, null)).rejects.toMatchObject({ name: 'ImportRetryError' });
+        hold.open();
+        await publish;
+        await nextChange(world, 3);
+    });
+
+    it('rejects a minute-old version read even while the lock is live', async () => {
+        const world = createWorld();
+        await run(world, 'draft');
+        world.article = article({ title: 'Update', updated_at: '2026-12-04T08:00:00Z' });
+        const hold = gate();
+        const update = run(world, null, { pauseAfter: { call: 'content.getVersioned', ...hold } });
+        await hold.paused;
+        at(MINUTE);
+        world.entries[0]!.version = 2;
+        hold.open();
+        await expect(update).rejects.toMatchObject({ name: 'ImportRetryError' });
+        expect(world.entries[0]?.version).toBe(2);
+    });
+
+    it('saves the legacy publish version before a crash at PATCH', async () => {
+        const world = createWorld();
+        await run(world, 'published', { storage: 'legacy' });
+        const hold = gate();
+        const publish = runPublishTask(makeContext(world, {
+            storage: 'legacy', kvCredentials: true,
+            pauseBefore: { call: 'http.fetch', ...hold }, dieAfter: 'http.fetch'
+        }), publishTask);
+        await hold.paused;
+        const saved = row(world)?.entryVersion;
+        hold.open();
+        await expect(publish).rejects.toThrow('The run ended');
+        expect(saved).toBe(2);
+        await nextChange(world, 3);
+    });
+
+    it.each(['delete', 'entry', 'collection', 'version'] as const)(
+        'merges a delayed legacy report after a change to %s',
+        async (change) => {
+            const world = createWorld();
+            await run(world, 'draft', { storage: 'legacy' });
+            const hold = gate();
+            const calls: string[] = [];
+            const report = runReportTask(makeContext(world, {
+                storage: 'legacy', calls, pauseBefore: { call: 'http.fetch', ...hold }
+            }), { kind: 'report', articleId: ARTICLE_ID, gone: false });
+            await hold.paused;
+            if (change === 'delete') world.rows.delete(ARTICLE_ID);
+            else if (change === 'version') {
+                world.article = article({ title: 'New', updated_at: '2026-12-04T08:00:00Z' });
+                await run(world, null, { storage: 'legacy' });
+            } else {
+                const replacement = change === 'entry' ? { entryId: 'other' } : { collection: 'pages' };
+                Object.assign(row(world)!, replacement);
+            }
+            const latest = structuredClone(row(world));
+            hold.open();
+            await report;
+            if (change === 'version') {
+                expect(row(world)).toMatchObject({
+                    entryVersion: 2, title: 'New', reported: { status: 'draft' },
+                    activity: { kind: 'reported' }
+                });
+                await nextChange(world, 3);
+            } else {
+                expect(row(world)).toEqual(latest);
+                expect(calls).not.toContain('storage.put');
+            }
+        }
+    );
+
+    it('keeps a legacy skipped publish from flagging a newer version', async () => {
+        const world = createWorld();
+        await run(world, 'published', { storage: 'legacy' });
+        const hold = gate();
+        const publish = runPublishTask(makeContext(world, {
+            storage: 'legacy', pauseBefore: { call: 'content.getVersioned', ...hold }
+        }), publishTask);
+        await hold.paused;
+        world.article = article({ title: 'New', updated_at: '2026-12-04T08:00:00Z' });
+        await run(world, null, { storage: 'legacy' });
+        hold.open();
+        await publish;
+        expect(row(world)).toMatchObject({ entryVersion: 2, conflict: false });
+        await nextChange(world, 3);
+    });
+
+    it('does not rewrite an unchanged legacy report', async () => {
+        const world = createWorld();
+        await run(world, 'draft', { storage: 'legacy' });
+        await drain(world, { storage: 'legacy' });
+        const calls: string[] = [];
+        await runReportTask(makeContext(world, { storage: 'legacy', calls }),
+            { kind: 'report', articleId: ARTICLE_ID, gone: false });
+        expect(calls).not.toContain('storage.put');
     });
 
     it('reads an existing link even without conditional storage or a link hint', async () => {

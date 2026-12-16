@@ -210,6 +210,8 @@ function sameIds(a: string[], b: string[]): boolean {
  * EmDash gave up on.
  */
 export const CLAIM_STALE_MS = 60_000;
+/** Give a stalled write time to return its version before taking the lock. */
+const LOCK_STALE_MS = 5 * 60_000;
 /** The newest entries that the recovery search reads. Each one has its body. */
 const RECOVERY_SCAN = 10;
 /** The host stamps `createdAt` with its own clock, not the plugin clock. */
@@ -228,9 +230,13 @@ export class ImportRetryError extends Error {
     }
 }
 
-export function isStaleClaim(claim: { at: string }, now = Date.now()): boolean {
+export function isStaleClaim(
+    claim: { at: string },
+    now = Date.now(),
+    lease = CLAIM_STALE_MS
+): boolean {
     const at = Date.parse(claim.at);
-    return !Number.isFinite(at) || now - at >= CLAIM_STALE_MS;
+    return !Number.isFinite(at) || now - at >= lease;
 }
 
 type ArticleStore = ReturnType<typeof articles>;
@@ -249,7 +255,7 @@ async function lockRow(
     articleId: string,
     row: VersionedArticle
 ): Promise<LockedLink & { guard: string }> {
-    if (row.lock && !isStaleClaim(row.lock)) throw busy(articleId);
+    if (row.lock && !isStaleClaim(row.lock, Date.now(), LOCK_STALE_MS)) throw busy(articleId);
     if (!row.record) throw busy(articleId);
     const at = new Date().toISOString();
     const guard = await store.claim(articleId, row.record, row.revision);
@@ -284,6 +290,10 @@ async function claimRecovery(
     return guard;
 }
 
+function sameEntry(a: ArticleRecord, b: Pick<ArticleRecord, 'entryId' | 'collection'>) {
+    return a.entryId === b.entryId && a.collection === b.collection;
+}
+
 const MISSING_ENTRY = Symbol('missing entry');
 
 // Never release a successor's lock. Even a failed PATCH must save a
@@ -294,23 +304,51 @@ async function withLink<T>(
     link: LockedLink,
     run: (record: ArticleRecord) => Promise<T>
 ): Promise<T> {
+    if (!store.conditional) {
+        const before = link.record.aranxUpdatedAt;
+        const result = await run(link.record);
+        if (link.record.aranxUpdatedAt !== before)
+            await store.link(articleId, link.record, link.guard);
+        return result;
+    }
     let result: T | undefined;
     try {
         result = await run(link.record);
         return result;
     } finally {
-        // afterDelete removes the link even while an import holds it.
-        // Retrying that import would create the entry the editor deleted.
-        if (result === MISSING_ENTRY) {
-            if (store.conditional && !(await store.link(articleId, link.record, link.guard))) {
-                const current = (await store.getVersioned(articleId))?.record;
-                if (current?.entryId === link.record.entryId &&
-                    current.collection === link.record.collection) throw busy(articleId);
-            }
-        } else if (!(await store.link(articleId, link.record, link.guard))) {
-            throw busy(articleId);
+        if (!(await store.link(articleId, link.record, link.guard))) {
+            // afterDelete removed the link. Retrying would recreate the entry.
+            if (result !== MISSING_ENTRY) throw busy(articleId);
+            const current = (await store.getVersioned(articleId))?.record;
+            if (current && sameEntry(current, link.record)) throw busy(articleId);
         }
     }
+}
+
+// Without conditional storage there is no lock to release. PATCH can take
+// seconds, so only merge this run's changes into a fresh matching link.
+async function withReport(
+    store: ArticleStore,
+    articleId: string,
+    link: LockedLink,
+    run: (record: ArticleRecord) => Promise<void>
+): Promise<void> {
+    if (store.conditional) return withLink(store, articleId, link, run);
+    const { record } = link;
+    const before = { ...record };
+    await run(record);
+    if (record.activity === before.activity && record.conflict === before.conflict)
+        return;
+    const latest = (await store.getVersioned(articleId))?.record;
+    if (!latest || !sameEntry(latest, record)) return;
+    if (record.reported !== before.reported) latest.reported = record.reported;
+    if (record.activity !== before.activity) {
+        latest.activity = record.activity;
+        latest.activityAt = record.activityAt;
+    }
+    if (!before.conflict && record.conflict && latest.entryVersion === record.entryVersion)
+        latest.conflict = true;
+    await store.link(articleId, latest, link.guard);
 }
 
 /**
@@ -1034,7 +1072,7 @@ export async function runPublishTask(
     const row = await store.getVersioned(task.articleId);
     if (!row?.record) return;
     const link = await lockRow(store, task.articleId, row);
-    await withLink(store, task.articleId, link, () =>
+    await withReport(store, task.articleId, link, () =>
         publishEntry(ctx, task, link)
     );
 }
@@ -1045,8 +1083,7 @@ async function publishEntry(
     link: LockedLink & { guard: string }
 ): Promise<void> {
     const { record } = link;
-    if (record.entryId !== task.entryId || record.collection !== task.collection)
-        return;
+    if (!sameEntry(record, task)) return;
     const publisher = ctx.content;
     if (!publisher?.getVersioned || !publisher.publish)
         throw new Error('The content:publish capability is not granted');
@@ -1116,9 +1153,14 @@ async function publishEntry(
             // Its readback can already include another save. Trust one step only.
             record.entryVersion = publishedVersion;
             // Keep the lock, but persist the version before a slow or failed PATCH.
-            const guard = await articles(ctx).claim(task.articleId, record, link.guard);
-            if (guard === null) throw busy(task.articleId);
-            link.guard = guard;
+            const store = articles(ctx);
+            if (store.conditional) {
+                const guard = await store.claim(task.articleId, record, link.guard);
+                if (guard === null) throw busy(task.articleId);
+                link.guard = guard;
+            } else {
+                await store.link(task.articleId, record, link.guard);
+            }
         }
     }
     await reportEntry(ctx, task.articleId, item, record, publishError); // up to 9
@@ -1137,7 +1179,7 @@ export async function runReportTask(
     }
     if (task.gone) return; // A new link replaced the deleted entry.
     const link = await lockRow(store, task.articleId, row);
-    await withLink(store, task.articleId, link, async (record) => {
+    await withReport(store, task.articleId, link, async (record) => {
         if (
             task.conflictEntryId &&
             (!record.conflict || record.entryId !== task.conflictEntryId)

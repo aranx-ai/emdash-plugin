@@ -7,7 +7,7 @@
 - A feed import and a webhook or publish task could update the same entry
   at once. The plugin then mistook its own writes for an editor's changes
   and skipped later updates. On hosts with conditional storage, tasks for
-  the same article now take turns. A lock expires after 60 seconds.
+  the same article now take turns. A lock expires after five minutes.
 
 ## 0.2.5
 
