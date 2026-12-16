@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-    createPluginRuntimeTestHost,
-    type PluginRuntimeTestHost
-} from '@emdash-cms/plugin-test';
+import { describe, expect, it } from 'vitest';
+import type { PluginRuntimeTestHost } from '@emdash-cms/plugin-test';
+import { useRuntimeHost } from './runtime-host';
 import { PANEL_ID } from '../src/panel';
 import { sign } from '../src/signature';
 import {
@@ -15,13 +13,6 @@ import {
 const API = 'https://api.aranx.com/api/v1/public';
 const SECRET = 'arx_whsec_test';
 const ARTICLE_ID = 'article-1';
-
-let host: PluginRuntimeTestHost | undefined;
-
-afterEach(async () => {
-    await host?.dispose();
-    host = undefined;
-});
 
 function article(overrides: Record<string, unknown> = {}) {
     return {
@@ -46,10 +37,7 @@ function article(overrides: Record<string, unknown> = {}) {
     };
 }
 
-async function setup() {
-    host = await createPluginRuntimeTestHost({
-        site: { url: 'https://blog.example.com' }
-    });
+async function setup(host: PluginRuntimeTestHost) {
     await host.fixtures.collection({
         slug: 'posts',
         label: 'Posts',
@@ -69,8 +57,11 @@ async function setup() {
     });
     await host.fixtures.plugin.setting('apiKey', 'arx_sk_test');
     await host.fixtures.plugin.setting('webhookSecret', SECRET);
+    // Schedule the feed after the ticks used to drain webhook tasks.
+    const now = Date.now();
+    host.scheduled.setTime(new Date(now + 15 * 60_000));
     await host.actions.plugin.activate();
-    return host;
+    host.scheduled.setTime(new Date(now));
 }
 
 async function deliver(
@@ -172,8 +163,10 @@ function user(role: number) {
 }
 
 describe('editor panel', () => {
-    it('lists each Aranx write to the entry, newest first', async () => {
-        const current = await setup();
+    const withHost = useRuntimeHost('https://blog.example.com');
+
+    it('lists each Aranx write to the entry, newest first', withHost(async (current) => {
+        await setup(current);
         await importAndUpdate(current);
         const [entry] = await current.inspect.content.list('posts');
 
@@ -201,10 +194,10 @@ describe('editor panel', () => {
             'updated',
             'imported'
         ]);
-    });
+    }));
 
-    it('says when the entry did not come from Aranx', async () => {
-        const current = await setup();
+    it('says when the entry did not come from Aranx', withHost(async (current) => {
+        await setup(current);
         const created = await current.actions.content.create('posts', {
             data: { title: 'Written by an editor' }
         });
@@ -220,11 +213,11 @@ describe('editor panel', () => {
         expect(blocks).toEqual([
             { type: 'context', text: 'This entry did not come from Aranx.' }
         ]);
-    });
+    }));
 
     // An Aranx entry has no owner, so EmDash asks for `content:edit_any`.
-    it('opens for editors, not only admins', async () => {
-        const current = await setup();
+    it('opens for editors, not only admins', withHost(async (current) => {
+        await setup(current);
         await importAndUpdate(current);
         const [entry] = await current.inspect.content.list('posts');
 
@@ -239,7 +232,7 @@ describe('editor panel', () => {
                 user: user(ROLE_CONTRIBUTOR)
             })
         ).rejects.toThrow('403');
-    });
+    }));
 });
 
 function record(overrides: Record<string, unknown> = {}) {
