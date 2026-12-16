@@ -47,6 +47,8 @@ describe('webhook probe freshness', () => {
 describe('webhook payload checks', () => {
     it('rejects an article event without article_id before it queues a task', async () => {
         const current = await setup();
+        // EmDash 1.6 already schedules the recurring feed on activation.
+        const before = await current.inspect.scheduledTasks();
         const timestamp = new Date().toISOString();
         const body = JSON.stringify({
             event: 'article.published',
@@ -65,6 +67,6 @@ describe('webhook payload checks', () => {
 
         expect(response.status).toBe(400);
         expect(await response.json()).toEqual({ error: 'invalid_payload' });
-        expect(await current.inspect.scheduledTasks()).toHaveLength(0);
+        expect(await current.inspect.scheduledTasks()).toEqual(before);
     });
 });

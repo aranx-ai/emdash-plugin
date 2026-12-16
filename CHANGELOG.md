@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.5
+
+### Fixed
+
+- A later Aranx import could overwrite an editor's work or publish a
+  pending draft. The plugin now skips updates and publication if the
+  EmDash entry version changed or the link has no saved version. This
+  includes existing links from earlier releases. Check **Recent sync
+  activity** for skipped changes.
+
 ## 0.2.4
 
 ### Fixed

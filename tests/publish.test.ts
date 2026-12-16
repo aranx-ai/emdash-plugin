@@ -15,6 +15,7 @@ function contentActionError(code: string, message: string): Error {
 function storedRecord(reported: Partial<ReportedState> | null): ArticleRecord {
     return {
         entryId: 'entry-1',
+        entryVersion: 1,
         collection: 'posts',
         aranxUpdatedAt: '2026-11-01T00:00:00.000Z',
         categoryIds: [],
@@ -45,7 +46,7 @@ function storedRecord(reported: Partial<ReportedState> | null): ArticleRecord {
  */
 function fakeContext(
     publish: Error | 'published',
-    stored: object | null = null
+    stored: object | null = storedRecord(null)
 ) {
     const fetch = vi.fn(async () => Response.json({ id: ARTICLE_ID }));
     const warn = vi.fn();
@@ -68,7 +69,7 @@ function fakeContext(
         },
         content: {
             getVersioned: async () => ({
-                item: { id: 'entry-1', status: 'draft' },
+                item: { id: 'entry-1', status: 'draft', version: 1 },
                 _rev: 'rev-1'
             }),
             publish: async () => {
@@ -77,6 +78,7 @@ function fakeContext(
                     item: {
                         id: 'entry-1',
                         status: 'published',
+                        version: 2,
                         publishedAt: '2026-11-05T10:00:00.000Z'
                     }
                 };
@@ -110,6 +112,32 @@ const rejected = (reason = REASON) =>
     contentActionError('PUBLISH_REJECTED', reason);
 
 describe('publish task', () => {
+    it.each([null, 'draft', 'published'] as const)(
+        'skips a live entry with an editor draft for requested status %s',
+        async (requestedStatus) => {
+            const { ctx, warn, fetch } = fakeContext('published');
+            const publish = vi.spyOn(ctx.content!, 'publish');
+            const read = vi.spyOn(ctx.content!, 'getVersioned');
+            const initial = await ctx.content!.getVersioned!('posts', 'entry-1');
+            read.mockResolvedValue({
+                _rev: 'rev-2',
+                item: {
+                    ...initial!.item,
+                    status: 'published',
+                    version: 2,
+                    liveRevisionId: 'live',
+                    draftRevisionId: 'editor-draft'
+                }
+            });
+
+            await runPublishTask(ctx, publishTask(requestedStatus));
+
+            expect(publish).not.toHaveBeenCalled();
+            expect(fetch).not.toHaveBeenCalled();
+            expect(warn).toHaveBeenCalledOnce();
+        }
+    );
+
     it('reports a draft with the reason when a site policy refuses the publish', async () => {
         const { ctx, fetch, warn } = fakeContext(rejected());
 
@@ -185,6 +213,7 @@ describe('publish task', () => {
                 id: 'entry-1',
                 status: 'published',
                 publishedAt: '2026-11-05T10:00:00.000Z',
+                version: 1,
                 liveRevisionId: 'rev-live',
                 draftRevisionId: 'rev-draft'
             },

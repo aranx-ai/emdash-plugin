@@ -17,13 +17,12 @@ export interface ReportedState {
 
 /**
  * The last sync step for an article, for the activity list on the admin
- * page. `in`: Aranx changed the entry. `out`: the plugin reported the entry
- * state to Aranx. The record write that a step makes anyway carries it, so
- * the list costs no extra call.
+ * page. `in`: the plugin imported or skipped an Aranx change.
+ * `out`: the plugin reported the entry state to Aranx.
  */
 export interface Activity {
     direction: 'in' | 'out';
-    kind: 'imported' | 'updated' | 'reported' | 'refused';
+    kind: 'imported' | 'updated' | 'conflict' | 'reported' | 'refused';
     /** The status sent to Aranx, for `reported` and `refused`. */
     status: string | null;
     /** The refusal reason, for `refused`. */
@@ -34,6 +33,8 @@ export interface ArticleRecord {
     entryId: string;
     collection: string;
     aranxUpdatedAt: string;
+    /** EmDash version after our last write. Missing on pre-0.2.5 links. */
+    entryVersion: number | null;
     /** Aranx IDs of the categories assigned at the last sync. */
     categoryIds: string[];
     featuredUrl: string | null;
@@ -95,7 +96,13 @@ function stringOrNull(value: unknown): string | null {
     return typeof value === 'string' ? value : null;
 }
 
-const ACTIVITY_KINDS = new Set(['imported', 'updated', 'reported', 'refused']);
+const ACTIVITY_KINDS = new Set([
+    'imported',
+    'updated',
+    'conflict',
+    'reported',
+    'refused'
+]);
 
 function toActivity(value: unknown): Activity | null {
     if (
@@ -133,6 +140,12 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
     return {
         entryId: value.entryId,
         collection: value.collection,
+        entryVersion:
+            typeof value.entryVersion === 'number' &&
+            Number.isSafeInteger(value.entryVersion) &&
+            value.entryVersion > 0
+                ? value.entryVersion
+                : null,
         aranxUpdatedAt: stringOrNull(value.aranxUpdatedAt) ?? '',
         categoryIds: Array.isArray(value.categoryIds)
             ? value.categoryIds.filter(

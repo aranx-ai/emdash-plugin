@@ -348,6 +348,19 @@ describe('article import', () => {
             status: 'published',
             data: { title: 'How to start a blog in 2027' }
         });
+        // The publish advanced the version but did not change the report.
+        // Another import must still recognize the plugin's own write.
+        await deliver(current, {
+            event: 'article.updated',
+            article_id: ARTICLE_ID
+        });
+        await queueArticle(current, article({
+            title: 'A third title',
+            updated_at: '2026-11-03T10:00:00.000Z'
+        }));
+        await drain(current);
+        expect(await current.inspect.content.get('posts', entries[0]!.id))
+            .toMatchObject({ status: 'published', data: { title: 'A third title' } });
         // Same featured image: no second download. Same state: no second report.
         const requests = current.http.requests();
         expect(
@@ -393,6 +406,67 @@ describe('article import', () => {
         ).toMatchObject({ aranxUpdatedAt: '2026-11-02T10:00:00.000Z' });
         expect(patches(current)).toHaveLength(1);
     });
+
+    it.each(['edit', 'legacy', 'publish'] as const)(
+        'keeps the EmDash revision on a conflict (%s)',
+        async (scenario) => {
+            const current = await setup();
+            await deliver(current, {
+                event: 'article.published',
+                article_id: ARTICLE_ID,
+                requested_status: 'published'
+            });
+            await queueArticle(current);
+            await queueFeatured(current);
+            await queuePatch(current);
+            await drain(current);
+
+            const [entry] = await current.inspect.content.list('posts');
+            const record = await current.inspect.storage.get('articles', ARTICLE_ID) as {
+                contentHash: string;
+                entryVersion: number;
+            };
+            if (scenario === 'legacy') {
+                await current.fixtures.plugin.storage('articles', ARTICLE_ID, {
+                    entryId: entry.id,
+                    collection: 'posts',
+                    aranxUpdatedAt: article().updated_at
+                });
+            } else {
+                await current.actions.content.update('posts', entry.id, {
+                    data: { title: 'Edited in EmDash' }
+                });
+            }
+            const before = await current.inspect.content.get('posts', entry.id);
+            await deliver(current, {
+                event: 'article.published',
+                article_id: ARTICLE_ID,
+                requested_status: 'published'
+            });
+            // An unchanged webhook goes straight to the publish task.
+            await queueArticle(
+                current,
+                scenario === 'publish'
+                    ? article()
+                    : article({
+                          title: 'Changed in Aranx',
+                          updated_at: '2026-11-02T10:00:00.000Z'
+                      })
+            );
+            await drain(current);
+
+            expect(await current.inspect.content.get('posts', entry.id)).toEqual(before);
+            const after = await current.inspect.storage.get('articles', ARTICLE_ID);
+            expect(after).toMatchObject({ activity: { kind: 'conflict' } });
+            if (scenario !== 'legacy') {
+                expect(after).toMatchObject({
+                    contentHash: record.contentHash,
+                    entryVersion: record.entryVersion
+                });
+            }
+            expect(patches(current)).toHaveLength(1);
+        }
+    );
 
     it('updates categories without publishing an editor draft', async () => {
         const current = await setup();
