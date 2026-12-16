@@ -134,7 +134,8 @@ function imageDimensions(image: AranxImage) {
  */
 async function featuredImageValue(
     ctx: PluginContext,
-    image: AranxImage
+    image: AranxImage,
+    canUpload: boolean
 ): Promise<Record<string, unknown>> {
     const alt = image.alt ? { alt: image.alt } : {};
     const external = {
@@ -143,7 +144,7 @@ async function featuredImageValue(
         ...alt,
         ...imageDimensions(image)
     };
-    if (!ctx.media?.upload || !ctx.http) return external;
+    if (!canUpload || !ctx.media?.upload || !ctx.http) return external;
     try {
         const response = await ctx.http.fetch(image.url);
         if (!response.ok) return external;
@@ -235,7 +236,8 @@ type ArticleStore = ReturnType<typeof articles>;
 type Slot =
     /** This run wrote the claim. Only this run creates the entry. */
     | { kind: 'claimed'; revision: string }
-    | { kind: 'linked'; record: ArticleRecord }
+    /** `revision` guards a write based on `record`, such as a skip. */
+    | { kind: 'linked'; record: ArticleRecord; revision: string }
     /** Another run wrote the claim and has not linked an entry yet. */
     | { kind: 'claim'; claim: ArticleClaim; revision: string };
 
@@ -255,10 +257,14 @@ async function openSlot(
         if (revision !== null) return { kind: 'claimed', revision };
     }
     const row = await store.getVersioned(articleId);
-    if (row?.record) return { kind: 'linked', record: row.record };
+    if (row?.record)
+        return { kind: 'linked', record: row.record, revision: row.revision };
     if (row?.claim)
         return { kind: 'claim', claim: row.claim, revision: row.revision };
-    if (readFirst || row) {
+    if (row && !readFirst) {
+        // Clear a malformed row. Retrying leaves the full budget for create.
+        await store.release(articleId, row.revision);
+    } else if (readFirst) {
         // No row, or a row that is neither a link nor a claim.
         const revision = await store.claim(
             articleId,
@@ -369,8 +375,7 @@ async function recoverClaim(
         );
     }
 
-    // The entry holds the claimed version. When Aranx changed the content
-    // since, the retry writes the new version over it.
+    // Only the original, untouched draft can stand in for the lost create result.
     const current = contentHash === claim.contentHash;
     const image = fields.image ? orphan.data[fields.image] : null;
     const featuredImage =
@@ -383,6 +388,10 @@ async function recoverClaim(
         withActivity(
             {
                 entryId: orphan.id,
+                // The plugin cannot prove that a same-title draft is the one
+                // it created, so a recovered link gets no write permission,
+                // like a link from before 0.2.5.
+                entryVersion: null,
                 collection: claim.collection,
                 aranxUpdatedAt: current ? article.updatedAt : claim.updatedAt,
                 categoryIds,
@@ -391,6 +400,7 @@ async function recoverClaim(
                 reported: null,
                 contentHash: claim.contentHash || null,
                 adopted: false,
+                conflict: false,
                 title: claim.title,
                 activity: null,
                 activityAt: null
@@ -430,7 +440,7 @@ async function recoverClaim(
     }); // 5
     if (!current) {
         throw new ImportRetryError(
-            `Linked entry ${orphan.id} to article ${article.id}. The retry writes the newer Aranx content.`
+            `Linked entry ${orphan.id} to article ${article.id}. The retry checks the newer Aranx content.`
         );
     }
 }
@@ -438,18 +448,137 @@ async function recoverClaim(
 /**
  * This run created an entry, but its claim changed before the link write:
  * a later run took the article over. Keep the entry if that run linked it.
- * Otherwise move it to the trash. 1 or 2 calls.
+ * A recovering run cannot prove that the entry is its own and links it
+ * without a version. This run created it, so it restores the version of
+ * its create when the link still holds the same content. Otherwise move
+ * the entry to the trash. 1 or 2 calls.
  */
 async function dropLostEntry(
     ctx: PluginContext,
     store: ArticleStore,
     articleId: string,
-    collection: string,
-    entryId: string
+    created: ArticleRecord
 ): Promise<void> {
     const row = await store.getVersioned(articleId); // 1
-    if (row?.record?.entryId === entryId) return;
-    await ctx.content?.delete?.(collection, entryId).catch(ignoreNotFound); // 2
+    const linked = row?.record;
+    if (linked?.entryId === created.entryId) {
+        if (
+            linked.entryVersion === null &&
+            created.entryVersion !== null &&
+            linked.collection === created.collection &&
+            linked.contentHash === created.contentHash
+        ) {
+            await store.link(
+                articleId,
+                { ...linked, entryVersion: created.entryVersion },
+                row!.revision
+            ); // 2
+        }
+        return;
+    }
+    await ctx.content
+        ?.delete?.(created.collection, created.entryId)
+        .catch(ignoreNotFound); // 2
+}
+
+// Only explicit conversion links and recovered creates can establish a
+// baseline without a write. Version 1 has never been saved since creation.
+function initialVersion(item: ContentItem | undefined): number | null {
+    return item?.version === 1 && !item.draftRevisionId ? 1 : null;
+}
+
+function matchesWrite(
+    record: ArticleRecord,
+    item: ContentItem
+): item is ContentItem & { version: number } {
+    return (
+        record.entryId === item.id &&
+        record.entryVersion !== null &&
+        record.entryVersion === item.version
+    );
+}
+
+/** Sent as `publish_error`, so the Aranx article page says why nothing changed. */
+export const CONFLICT_ERROR =
+    'Aranx did not update or publish this entry: it may have been edited or scheduled in EmDash since Aranx last wrote it. Aranx kept the EmDash version.';
+
+type Skip =
+    /**
+     * An Aranx change the entry did not take. The record stores the Aranx
+     * version as seen, so a later `updated_at` bump with the same content
+     * (such as the conflict report itself) does not repeat the skip and
+     * report. The report runs as its own task: the article task has no
+     * subrequests left. 2 calls.
+     */
+    | { action: 'update'; aranxUpdatedAt: string; contentHash: string }
+    /**
+     * A publish the entry did not take. Aranx hears about it only when it
+     * asked for the publish. Up to 6 calls.
+     */
+    | { action: 'publish'; requested: boolean };
+
+async function skipConflict(
+    ctx: PluginContext,
+    articleId: string,
+    record: ArticleRecord,
+    /** The row revision that `record` was read at. */
+    revision: string,
+    item: ContentItem,
+    skip: Skip
+): Promise<void> {
+    ctx.log.warn(`Skipped Aranx ${skip.action} to keep the EmDash entry`, {
+        articleId,
+        entryId: record.entryId,
+        expectedVersion: record.entryVersion,
+        currentVersion: item.version
+    });
+    // The conflict flag means the entry does not hold the Aranx content. A
+    // publish blocked only by a schedule leaves the applied content, so a
+    // retry after the editor cancels the schedule can still publish it.
+    const kept = {
+        ...record,
+        conflict:
+            skip.action === 'update' ||
+            record.conflict ||
+            !matchesWrite(record, item)
+    };
+    if (skip.action === 'publish' && skip.requested) {
+        await reportEntry(ctx, articleId, item, kept, CONFLICT_ERROR);
+        return;
+    }
+    if (skip.action === 'update') {
+        // Queue first: a failed queue retries the task before the record
+        // marks this Aranx version as seen.
+        await scheduleTask(ctx, {
+            kind: 'report',
+            articleId,
+            gone: false,
+            conflictEntryId: record.entryId
+        });
+    }
+    // A conditional write: another task may have written a newer entry
+    // version since `record` was read, and this snapshot must not restore
+    // the older one.
+    const saved = await articles(ctx).link(
+        articleId,
+        withActivity(
+            skip.action === 'update'
+                ? {
+                      ...kept,
+                      aranxUpdatedAt: skip.aranxUpdatedAt,
+                      contentHash: skip.contentHash
+                  }
+                : kept,
+            { direction: 'in', kind: 'conflict', status: null, error: null }
+        ),
+        revision
+    );
+    // The retry compares against the newer link. A skipped publish needs no
+    // retry: the task that wrote the newer link queued its own publish.
+    if (!saved && skip.action === 'update')
+        throw new ImportRetryError(
+            `Another run changed the record of article ${articleId}`
+        );
 }
 
 /**
@@ -461,8 +590,10 @@ async function dropLostEntry(
  * the row is absent), and replaces the claim with the link record only if
  * the claim is unchanged. A run that finds a live claim fails and EmDash
  * retries it. A run that finds a stale claim links the entry that the dead
- * run created. Worst case: 9 calls, as before 0.2.1, plus 1 when `linked`
- * guesses wrong.
+ * run created. At most 10 calls: config, fetch, slot, schema, two image
+ * calls, version check, write, store, schedule. A create skips the version
+ * check and a lost claim uses two cleanup calls instead of scheduling.
+ * A second config or slot call leaves no room for the two image calls.
  */
 export async function runArticleTask(
     ctx: PluginContext,
@@ -560,17 +691,32 @@ export async function runArticleTask(
                 requestedStatus
             }); // 4
         }
-        await store.put(articleId, {
-            ...record,
-            aranxUpdatedAt: article.updatedAt,
-            contentHash,
-            categoryIds,
-            title: article.title,
-            ...(record.adopted && {
-                featuredUrl: featured?.url ?? null,
-                adopted: false
-            })
-        }); // 5
+        const baseline =
+            record.adopted && writer.getVersioned
+                ? await writer.getVersioned(record.collection, record.entryId)
+                : null; // 5
+        // Conditional: a publish may have saved a newer entry version since
+        // this run read the link. The retry starts from the newer link.
+        const saved = await store.link(
+            articleId,
+            {
+                ...record,
+                aranxUpdatedAt: article.updatedAt,
+                contentHash,
+                categoryIds,
+                title: article.title,
+                ...(record.adopted && {
+                    entryVersion: initialVersion(baseline?.item),
+                    featuredUrl: featured?.url ?? null,
+                    adopted: false
+                })
+            },
+            slot.kind === 'linked' ? slot.revision : ''
+        ); // 5 or 6
+        if (!saved)
+            throw new ImportRetryError(
+                `Another run changed the record of article ${articleId}`
+            );
         return;
     }
 
@@ -580,7 +726,13 @@ export async function runArticleTask(
     try {
         fields = await readFields(ctx, collection); // 4
         if (fields.image && featured && featured.url !== record?.featuredUrl) {
-            featuredImage = await featuredImageValue(ctx, featured); // 5, 6
+            // KV credentials and a wrong link hint each cost one extra call.
+            const canUpload =
+                config.storage === 'settings' &&
+                !!config.webhookSecret &&
+                linked === !!record &&
+                (!record || record.entryVersion !== null);
+            featuredImage = await featuredImageValue(ctx, featured, canUpload); // 5, 6
         }
     } catch (error) {
         // No entry exists yet, so the retry may create it without waiting
@@ -611,22 +763,50 @@ export async function runArticleTask(
     }
 
     let entryId: string;
+    let entryVersion: number | null;
     if (record) {
+        // The sandbox update has no _rev precondition. Do the check after
+        // image I/O, immediately before the write, to minimize the race.
+        if (!writer.getVersioned)
+            throw new Error('The content:publish capability is not granted');
+        const current = await writer.getVersioned(collection, record.entryId); // 7
+        if (!current) return;
+        // Scheduling does not advance the version. EmDash would publish
+        // the Aranx write at the editor's scheduled time.
+        if (
+            !matchesWrite(record, current.item) ||
+            current.item.scheduledAt != null
+        ) {
+            await skipConflict(ctx, articleId, record, slot.revision, current.item, {
+                action: 'update',
+                aranxUpdatedAt: article.updatedAt,
+                contentHash
+            }); // 8, 9
+            return;
+        }
         try {
             entryId = (await writer.update(collection, record.entryId, data))
-                .id; // 7
+                .id; // 8
+            // Cloudflare 1.6 contentUpdate drops the version and revision
+            // IDs. updateDraftAware increments version once. Never adopt a
+            // later read here: it could already include an editor's save.
+            entryVersion = current.item.version + 1;
         } catch (error) {
             // An editor moved the entry to the trash. Keep it there.
             if (errorCode(error) === 'NOT_FOUND') return;
             throw error;
         }
     } else {
-        entryId = (await writer.create(collection, data)).id; // 7
+        const created = await writer.create(collection, data); // 7
+        entryId = created.id;
+        // EmDash inserts version 1. A higher readback includes another save.
+        entryVersion = initialVersion(created);
     }
 
     const next = withActivity(
         {
             entryId,
+            entryVersion,
             collection,
             aranxUpdatedAt: article.updatedAt,
             categoryIds,
@@ -635,6 +815,7 @@ export async function runArticleTask(
             reported: record?.reported ?? null,
             contentHash,
             adopted: false,
+            conflict: false,
             title: article.title,
             activity: null,
             activityAt: null
@@ -648,12 +829,40 @@ export async function runArticleTask(
     );
     if (slot.kind === 'claimed') {
         if (!(await store.link(articleId, next, slot.revision))) {
-            await dropLostEntry(ctx, store, articleId, collection, entryId); // 9, 10
+            await dropLostEntry(ctx, store, articleId, next); // 9, 10
             return;
         }
-    } else {
-        await store.put(articleId, next);
-    } // 8
+    } else if (
+        slot.kind === 'linked' &&
+        !(await store.link(articleId, next, slot.revision))
+    ) {
+        // Another task wrote the link after this run read it, for example a
+        // second import of the same article or a publish. If it advanced the
+        // entry once from the same version, both writes reached the entry,
+        // so the entry is one version further. Anything else retries, and
+        // the retry checks the newer link.
+        const row = await store.getVersioned(articleId); // 9
+        const latest = row?.record;
+        if (
+            !row ||
+            !latest ||
+            latest.entryId !== entryId ||
+            entryVersion === null ||
+            latest.entryVersion !== entryVersion ||
+            !(await store.link(
+                articleId,
+                {
+                    ...next,
+                    entryVersion: entryVersion + 1,
+                    reported: latest.reported
+                },
+                row.revision
+            )) // 10
+        )
+            throw new ImportRetryError(
+                `Another run changed the record of article ${articleId}`
+            );
+    } // 8 or 9
 
     const categoriesChanged = !sameIds(categoryIds, record?.categoryIds ?? []);
     await scheduleTask(
@@ -674,7 +883,7 @@ export async function runArticleTask(
                   collection,
                   requestedStatus
               }
-    ); // 9
+    ); // 9 or 10
 }
 
 /**
@@ -775,7 +984,7 @@ export async function runTermsTask(
 /**
  * Step 3. Publishes when Aranx asks, or when the entry is live and has new
  * changes. A `draft` request never takes a live entry down. Then reports the
- * state. Worst case: 9 calls.
+ * state. Worst case: 10 calls.
  */
 export async function runPublishTask(
     ctx: PluginContext,
@@ -793,6 +1002,15 @@ export async function runPublishTask(
         await reportEntry(ctx, task.articleId, null);
         return;
     }
+    const store = articles(ctx);
+    const row = await store.getVersioned(task.articleId); // 2
+    const record = row?.record;
+    if (
+        !row ||
+        !record ||
+        record.entryId !== task.entryId ||
+        record.collection !== task.collection
+    ) return;
     let item = versioned.item;
     const live = item.status === 'published';
     const hasChanges =
@@ -801,17 +1019,40 @@ export async function runPublishTask(
             item.draftRevisionId !== item.liveRevisionId);
     const shouldPublish =
         (task.requestedStatus === 'published' || live) && hasChanges;
-    // A request from Aranx clears an earlier refusal. A feed import keeps it.
-    let publishError: string | null | undefined = task.requestedStatus
-        ? null
-        : undefined;
+    // A request from Aranx clears an earlier refusal. A feed import keeps a
+    // policy refusal, but this task runs after a write that resolved any
+    // conflict, so it clears the conflict reason.
+    let publishError: string | null | undefined =
+        task.requestedStatus ||
+        (!record.conflict && record.reported?.publishError === CONFLICT_ERROR)
+            ? null
+            : undefined;
+    // Keep the EmDash version when an editor saved or scheduled the entry
+    // (scheduling does not advance the version), and keep telling Aranx
+    // about an earlier skip until the plugin writes the entry again.
+    const keep = () =>
+        skipConflict(ctx, task.articleId, record, row.revision, item, {
+            action: 'publish',
+            requested: task.requestedStatus !== null
+        }); // 3 to 8
+    // While a conflict lasts the entry holds the editor's content, not the
+    // Aranx version, so nothing publishes it on Aranx's behalf.
+    if (record.conflict && (shouldPublish || task.requestedStatus !== null)) {
+        await keep();
+        return;
+    }
     if (shouldPublish) {
+        if (!matchesWrite(record, item) || item.scheduledAt != null) {
+            await keep();
+            return;
+        }
+        const publishedVersion = item.version + 1;
         try {
             item = (
                 await publisher.publish(task.collection, task.entryId, {
                     _rev: versioned._rev
                 })
-            ).item; // 2
+            ).item; // 3
         } catch (error) {
             // A site plugin refused the publish through `content:beforePublish`,
             // for example because the entry has no category. A retry gets the
@@ -822,14 +1063,20 @@ export async function runPublishTask(
             ctx.log.warn('The site refused to publish the Aranx article', {
                 articleId: task.articleId,
                 reason
-            }); // 3
+            }); // 4
             publishError = toPublishError(reason);
         }
+        if (typeof publishError !== 'string') {
+            // Publish advances the version even when the report is unchanged.
+            // Its readback can already include another save. Trust one step only.
+            record.entryVersion = publishedVersion;
+            await store.put(task.articleId, record); // 4
+        }
     }
-    await reportEntry(ctx, task.articleId, item, undefined, publishError); // 4 to 9
+    await reportEntry(ctx, task.articleId, item, record, publishError); // 5 to 10
 }
 
-/** Reports the entry state after an editor changes it. Worst case: 6 calls. */
+/** Reports the entry state after an editor changes it. Worst case: 8 calls. */
 export async function runReportTask(
     ctx: PluginContext,
     task: Extract<Task, { kind: 'report' }>
@@ -840,6 +1087,13 @@ export async function runReportTask(
     }
     const record = await articles(ctx).get(task.articleId); // 1
     if (!record) return;
+    // A delayed conflict report must not reach a replacement entry or
+    // repeat a conflict that a later write resolved.
+    if (
+        task.conflictEntryId &&
+        (!record.conflict || record.entryId !== task.conflictEntryId)
+    )
+        return;
     const item =
         (await ctx.content?.get(record.collection, record.entryId)) ?? null; // 2
     await reportEntry(ctx, task.articleId, item, record);
@@ -905,7 +1159,7 @@ export function buildReport(
  * Sends `PATCH /articles/{id}` when the state differs from the last report,
  * and after every refusal. `rejection` is the refusal reason of a publish
  * task, `null` to clear an earlier one, or `undefined` to keep it. Worst
- * case: 6 calls.
+ * case: 7 calls.
  */
 async function reportEntry(
     ctx: PluginContext,
@@ -917,6 +1171,9 @@ async function reportEntry(
     const store = articles(ctx);
     const config = await readConfig(ctx); // 1
     const record = knownRecord ?? (await store.get(articleId)); // 2
+    // An ordinary report while a conflict lasts would clear the reason in
+    // Aranx, which clears it itself on a published or scheduled status.
+    if (rejection === undefined && record?.conflict) rejection = CONFLICT_ERROR;
     const publicUrl =
         item?.status === 'published' && record && ctx.content?.getPublicUrl
             ? await ctx.content.getPublicUrl(record.collection, record.entryId) // 3
@@ -965,19 +1222,45 @@ async function reportEntry(
         if (error instanceof AranxApiError && error.status === 404) return;
         throw error;
     }
-    if (record)
-        await store.put(
-            articleId,
-            withActivity(
-                { ...record, reported: state },
-                {
-                    direction: 'out',
-                    kind: refused ? 'refused' : 'reported',
-                    status: state.status,
-                    error: refused ? state.publishError : null
-                }
-            )
-        ); // 5
+    if (!record) return;
+    // The PATCH can take seconds. Another task may have written a new entry
+    // version meanwhile, so merge the report into the current row instead of
+    // writing back the copy read before the PATCH. A lost race throws, and
+    // the retry reports again.
+    const row = await store.getVersioned(articleId); // 5
+    const latest = row?.record;
+    if (!latest || latest.entryId !== record.entryId) return;
+    const saved = await store.link(
+        articleId,
+        withActivity(
+            {
+                ...latest,
+                reported: state,
+                // A skipped publish reports with a flagged copy. Keep the
+                // flag if the link still points at the same entry version.
+                conflict:
+                    latest.conflict ||
+                    (record.conflict &&
+                        latest.entryVersion === record.entryVersion)
+            },
+            {
+                direction: 'out',
+                kind:
+                    rejection === CONFLICT_ERROR
+                        ? 'conflict'
+                        : refused
+                          ? 'refused'
+                          : 'reported',
+                status: state.status,
+                error: refused ? state.publishError : null
+            }
+        ),
+        row.revision
+    ); // 6
+    if (!saved)
+        throw new Error(
+            `The record of article ${articleId} changed during the report`
+        );
 }
 
 /** Aranx refused the API key: revoked, or replaced by another connection. */

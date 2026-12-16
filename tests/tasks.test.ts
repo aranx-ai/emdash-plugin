@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { CronEvent } from 'emdash/plugin';
-import { FEED_NEXT_TASK, FEED_TASK, parseTask } from '../src/tasks';
+import { FEED_NEXT_TASK, FEED_TASK, parseTask, scheduleTask } from '../src/tasks';
+import type { PluginContext } from 'emdash/plugin';
 
 function event(name: string, data?: Record<string, unknown>): CronEvent {
     return { name, data, scheduledAt: '2026-11-05T10:00:00.000Z' };
@@ -127,6 +128,30 @@ describe('parseTask', () => {
         expect(
             parseTask(event('report_article-1', { ...base, gone: true }))
         ).toEqual({ kind: 'report', articleId: 'article-1', gone: true });
+    });
+
+    it('names a conflict report apart from a plain report', async () => {
+        const schedule = vi.fn(async () => {});
+        const ctx = { cron: { schedule } } as unknown as PluginContext;
+        const base = { kind: 'report', articleId: 'article-1' } as const;
+        await scheduleTask(ctx, { ...base, gone: false });
+        await scheduleTask(ctx, {
+            ...base,
+            gone: false,
+            conflictEntryId: 'entry-1'
+        });
+        expect(schedule.mock.calls.map((call) => (call as unknown[])[0])).toEqual([
+            'report_article-1',
+            'report_article-1_conflict'
+        ]);
+        expect(
+            parseTask(
+                event('report_article-1_conflict', {
+                    ...base,
+                    conflictEntryId: 'entry-1'
+                })
+            )
+        ).toEqual({ ...base, gone: false, conflictEntryId: 'entry-1' });
     });
 
     it('returns null for an unknown step kind', () => {
