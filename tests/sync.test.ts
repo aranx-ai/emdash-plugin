@@ -98,7 +98,12 @@ async function setup(host: PluginRuntimeTestHost) {
     });
     await host.fixtures.plugin.setting('apiKey', API_KEY);
     await host.fixtures.plugin.setting('webhookSecret', SECRET);
+    // Activation schedules a recurring feed on a quarter hour. Keep it
+    // beyond even the three-minute retry tick. Feed tests invoke it directly.
+    const now = Date.now();
+    host.scheduled.setTime(new Date(now + 15 * 60_000));
     await host.actions.plugin.activate();
+    host.scheduled.setTime(new Date(now));
 }
 
 async function deliver(
@@ -179,7 +184,11 @@ describe('webhook receiver', () => {
         const response = await deliver(current, { event: 'test' });
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ received: true });
-        expect(await current.inspect.scheduledTasks()).toHaveLength(1); // only the feed
+        const tasks = await current.inspect.scheduledTasks();
+        expect(tasks.map((task) => task.name)).toEqual(['feed']);
+        expect(Date.parse(String(tasks[0]!.nextRunAt))).toBeGreaterThan(
+            Date.now() + 3 * 60_000
+        );
     }));
 
     it('rejects a replayed delivery and another website', withHost(async (current) => {
