@@ -65,7 +65,13 @@ export type Task =
           collection: string;
           requestedStatus: RequestedStatus | null;
       }
-    | { kind: 'report'; articleId: string; gone: boolean }
+    | {
+          kind: 'report';
+          articleId: string;
+          gone: boolean;
+          /** The plugin skipped an Aranx change to keep an editor's version. */
+          conflict?: boolean;
+      }
     | { kind: 'feed' }
     /** Trades the one-time code of an Aranx "Reconnect" for new keys. */
     | { kind: 'rotate'; code: string }
@@ -192,7 +198,12 @@ export function parseTask(event: CronEvent): Task | null {
                   }
                 : null;
         case 'report':
-            return { kind: 'report', articleId, gone: data.gone === true };
+            return {
+                kind: 'report',
+                articleId,
+                gone: data.gone === true,
+                ...(data.conflict === true && { conflict: true })
+            };
         default:
             return null;
     }

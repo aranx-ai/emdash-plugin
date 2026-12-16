@@ -8,7 +8,8 @@
   pending draft. The plugin now skips updates and publication if the
   EmDash entry version changed or the link has no saved version. This
   includes existing links from earlier releases. Check **Recent sync
-  activity** for skipped changes.
+  activity** for skipped changes. Aranx shows the reason on the
+  article page for a skipped update and for a skipped publish it asked for.
 
 ## 0.2.4
 

@@ -473,28 +473,63 @@ function matchesWrite(
     );
 }
 
+/** Sent as `publish_error`, so the Aranx article page says why nothing changed. */
+export const CONFLICT_ERROR =
+    'This entry was changed in EmDash after Aranx last wrote it. Aranx kept the EmDash version and did not update or publish it.';
+
+type Skip =
+    /**
+     * An Aranx change the entry did not take. The record stores the Aranx
+     * version as seen, so a later `updated_at` bump with the same content
+     * (such as the conflict report itself) does not repeat the skip and
+     * report. The report runs as its own task: the article task has no
+     * subrequests left. 2 calls.
+     */
+    | { action: 'update'; aranxUpdatedAt: string; contentHash: string }
+    /**
+     * A publish the entry did not take. Aranx hears about it only when it
+     * asked for the publish. Up to 5 calls.
+     */
+    | { action: 'publish'; requested: boolean };
+
 async function skipConflict(
     ctx: PluginContext,
     articleId: string,
     record: ArticleRecord,
     item: ContentItem,
-    action: 'update' | 'publish'
+    skip: Skip
 ): Promise<void> {
-    ctx.log.warn(`Skipped Aranx ${action} to keep the EmDash entry`, {
+    ctx.log.warn(`Skipped Aranx ${skip.action} to keep the EmDash entry`, {
         articleId,
         entryId: record.entryId,
         expectedVersion: record.entryVersion,
         currentVersion: item.version
     });
+    if (skip.action === 'publish' && skip.requested) {
+        await reportEntry(ctx, articleId, item, record, CONFLICT_ERROR);
+        return;
+    }
     await articles(ctx).put(
         articleId,
-        withActivity(record, {
-            direction: 'in',
-            kind: 'conflict',
-            status: null,
-            error: null
-        })
+        withActivity(
+            skip.action === 'update'
+                ? {
+                      ...record,
+                      aranxUpdatedAt: skip.aranxUpdatedAt,
+                      contentHash: skip.contentHash
+                  }
+                : record,
+            { direction: 'in', kind: 'conflict', status: null, error: null }
+        )
     );
+    if (skip.action === 'update') {
+        await scheduleTask(ctx, {
+            kind: 'report',
+            articleId,
+            gone: false,
+            conflict: true
+        });
+    }
 }
 
 /**
@@ -678,7 +713,11 @@ export async function runArticleTask(
         const current = await writer.getVersioned(collection, record.entryId); // 7
         if (!current) return;
         if (!matchesWrite(record, current.item)) {
-            await skipConflict(ctx, articleId, record, current.item, 'update');
+            await skipConflict(ctx, articleId, record, current.item, {
+                action: 'update',
+                aranxUpdatedAt: article.updatedAt,
+                contentHash
+            }); // 8, 9
             return;
         }
         try {
@@ -890,7 +929,10 @@ export async function runPublishTask(
         : undefined;
     if (shouldPublish) {
         if (!matchesWrite(record, item)) {
-            await skipConflict(ctx, task.articleId, record, item, 'publish');
+            await skipConflict(ctx, task.articleId, record, item, {
+                action: 'publish',
+                requested: task.requestedStatus !== null
+            }); // 3 to 7
             return;
         }
         const publishedVersion = item.version + 1;
@@ -936,7 +978,13 @@ export async function runReportTask(
     if (!record) return;
     const item =
         (await ctx.content?.get(record.collection, record.entryId)) ?? null; // 2
-    await reportEntry(ctx, task.articleId, item, record);
+    await reportEntry(
+        ctx,
+        task.articleId,
+        item,
+        record,
+        task.conflict ? CONFLICT_ERROR : undefined
+    );
 }
 
 const MAX_PUBLISH_ERROR_LENGTH = 1000;

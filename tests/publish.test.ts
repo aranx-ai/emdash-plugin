@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginContext } from 'emdash/plugin';
-import { runPublishTask } from '../src/sync';
+import { CONFLICT_ERROR, runPublishTask } from '../src/sync';
 import type { ArticleRecord, ReportedState } from '../src/store';
 
 const API = 'https://api.aranx.com/api/v1/public';
@@ -115,7 +115,7 @@ describe('publish task', () => {
     it.each([null, 'draft', 'published'] as const)(
         'skips a live entry with an editor draft for requested status %s',
         async (requestedStatus) => {
-            const { ctx, warn, fetch } = fakeContext('published');
+            const { ctx, warn, fetch, bodies, reported } = fakeContext('published');
             const publish = vi.spyOn(ctx.content!, 'publish');
             const read = vi.spyOn(ctx.content!, 'getVersioned');
             const initial = await ctx.content!.getVersioned!('posts', 'entry-1');
@@ -133,8 +133,21 @@ describe('publish task', () => {
             await runPublishTask(ctx, publishTask(requestedStatus));
 
             expect(publish).not.toHaveBeenCalled();
-            expect(fetch).not.toHaveBeenCalled();
             expect(warn).toHaveBeenCalledOnce();
+            if (requestedStatus === null) {
+                // A feed import tells Aranx nothing: Aranx asked for nothing.
+                expect(fetch).not.toHaveBeenCalled();
+            } else {
+                // Aranx asked, so its article page shows why nothing happened.
+                expect(bodies()).toEqual([
+                    {
+                        status: 'published',
+                        url: 'https://site.example/posts/entry-1',
+                        publish_error: CONFLICT_ERROR
+                    }
+                ]);
+                expect(reported()?.publishError).toBe(CONFLICT_ERROR);
+            }
         }
     );
 

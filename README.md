@@ -220,6 +220,11 @@ draft. A mismatch stops the update or publish. **Recent sync activity**
 shows **Skipped**. A status change that advances the version also stops
 later writes.
 
+The plugin tells Aranx about a skipped content update, and about a skipped
+publish that Aranx asked for. It sends the reason in `publish_error`, and
+the Aranx article page shows it. It reports each Aranx version once: the
+record keeps the skipped version as seen.
+
 Links made before 0.2.5 have no saved version. The plugin skips content
 updates and publication on those links, even if nobody edited the entry.
 It cannot verify who last saved it. Review and publish those entries in

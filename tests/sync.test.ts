@@ -6,7 +6,7 @@ import {
 import pkg from '../package.json' with { type: 'json' };
 import { parseArticle } from '../src/aranx-api';
 import { sign } from '../src/signature';
-import { hashArticle } from '../src/sync';
+import { CONFLICT_ERROR, hashArticle } from '../src/sync';
 
 const API = 'https://api.aranx.com/api/v1/public';
 const SECRET = 'arx_whsec_test';
@@ -453,18 +453,33 @@ describe('article import', () => {
                           updated_at: '2026-11-02T10:00:00.000Z'
                       })
             );
+            await queuePatch(current);
             await drain(current);
 
             expect(await current.inspect.content.get('posts', entry.id)).toEqual(before);
             const after = await current.inspect.storage.get('articles', ARTICLE_ID);
-            expect(after).toMatchObject({ activity: { kind: 'conflict' } });
+            // The conflict report sets the activity, with the reason.
+            expect(after).toMatchObject({
+                activity: { kind: 'refused', error: CONFLICT_ERROR },
+                reported: { publishError: CONFLICT_ERROR }
+            });
             if (scenario !== 'legacy') {
-                expect(after).toMatchObject({
-                    contentHash: record.contentHash,
-                    entryVersion: record.entryVersion
-                });
+                expect(after).toMatchObject({ entryVersion: record.entryVersion });
             }
-            expect(patches(current)).toHaveLength(1);
+            if (scenario === 'publish') {
+                expect(after).toMatchObject({ contentHash: record.contentHash });
+            } else {
+                // The skipped Aranx version counts as seen, so it is not retried.
+                expect(after).toMatchObject({
+                    aranxUpdatedAt: '2026-11-02T10:00:00.000Z'
+                });
+                expect(
+                    (after as { contentHash: string }).contentHash
+                ).not.toBe(record.contentHash);
+            }
+            const sent = patches(current);
+            expect(sent).toHaveLength(2);
+            expect(sent[1].body).toMatchObject({ publish_error: CONFLICT_ERROR });
         }
     );
 
