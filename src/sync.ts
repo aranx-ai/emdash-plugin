@@ -386,7 +386,8 @@ async function recoverClaim(
         withActivity(
             {
                 entryId: orphan.id,
-                entryVersion: initialVersion(orphan),
+                // A same-title draft with another body may be an editor's.
+                entryVersion: current ? initialVersion(orphan) : null,
                 collection: claim.collection,
                 aranxUpdatedAt: current ? article.updatedAt : claim.updatedAt,
                 categoryIds,
@@ -489,7 +490,7 @@ type Skip =
     | { action: 'update'; aranxUpdatedAt: string; contentHash: string }
     /**
      * A publish the entry did not take. Aranx hears about it only when it
-     * asked for the publish. Up to 5 calls.
+     * asked for the publish. Up to 6 calls.
      */
     | { action: 'publish'; requested: boolean };
 
@@ -518,7 +519,7 @@ async function skipConflict(
             kind: 'report',
             articleId,
             gone: false,
-            conflict: true
+            conflictEntryId: record.entryId
         });
     }
     await articles(ctx).put(
@@ -716,7 +717,12 @@ export async function runArticleTask(
             throw new Error('The content:publish capability is not granted');
         const current = await writer.getVersioned(collection, record.entryId); // 7
         if (!current) return;
-        if (!matchesWrite(record, current.item)) {
+        // Scheduling does not advance the version. EmDash would publish
+        // the Aranx write at the editor's scheduled time.
+        if (
+            !matchesWrite(record, current.item) ||
+            current.item.scheduledAt != null
+        ) {
             await skipConflict(ctx, articleId, record, current.item, {
                 action: 'update',
                 aranxUpdatedAt: article.updatedAt,
@@ -739,7 +745,8 @@ export async function runArticleTask(
     } else {
         const created = await writer.create(collection, data); // 7
         entryId = created.id;
-        entryVersion = created.version ?? null;
+        // EmDash inserts version 1. A higher readback includes another save.
+        entryVersion = initialVersion(created);
     }
 
     const next = withActivity(
@@ -895,7 +902,7 @@ export async function runTermsTask(
 /**
  * Step 3. Publishes when Aranx asks, or when the entry is live and has new
  * changes. A `draft` request never takes a live entry down. Then reports the
- * state. Worst case: 9 calls.
+ * state. Worst case: 10 calls.
  */
 export async function runPublishTask(
     ctx: PluginContext,
@@ -928,10 +935,14 @@ export async function runPublishTask(
             item.draftRevisionId !== item.liveRevisionId);
     const shouldPublish =
         (task.requestedStatus === 'published' || live) && hasChanges;
-    // A request from Aranx clears an earlier refusal. A feed import keeps it.
-    let publishError: string | null | undefined = task.requestedStatus
-        ? null
-        : undefined;
+    // A request from Aranx clears an earlier refusal. A feed import keeps a
+    // policy refusal, but this task runs after a write that resolved any
+    // conflict, so it clears the conflict reason.
+    let publishError: string | null | undefined =
+        task.requestedStatus ||
+        (!record.conflict && record.reported?.publishError === CONFLICT_ERROR)
+            ? null
+            : undefined;
     // Keep the EmDash version when an editor saved or scheduled the entry
     // (scheduling does not advance the version), and keep telling Aranx
     // about an earlier skip until the plugin writes the entry again.
@@ -939,8 +950,10 @@ export async function runPublishTask(
         skipConflict(ctx, task.articleId, record, item, {
             action: 'publish',
             requested: task.requestedStatus !== null
-        }); // 3 to 7
-    if (!shouldPublish && task.requestedStatus !== null && record.conflict) {
+        }); // 3 to 8
+    // While a conflict lasts the entry holds the editor's content, not the
+    // Aranx version, so nothing publishes it on Aranx's behalf.
+    if (record.conflict && (shouldPublish || task.requestedStatus !== null)) {
         await keep();
         return;
     }
@@ -976,10 +989,10 @@ export async function runPublishTask(
             await store.put(task.articleId, record); // 4
         }
     }
-    await reportEntry(ctx, task.articleId, item, record, publishError); // 5 to 9
+    await reportEntry(ctx, task.articleId, item, record, publishError); // 5 to 10
 }
 
-/** Reports the entry state after an editor changes it. Worst case: 6 calls. */
+/** Reports the entry state after an editor changes it. Worst case: 8 calls. */
 export async function runReportTask(
     ctx: PluginContext,
     task: Extract<Task, { kind: 'report' }>
@@ -990,15 +1003,16 @@ export async function runReportTask(
     }
     const record = await articles(ctx).get(task.articleId); // 1
     if (!record) return;
+    // A delayed conflict report must not reach a replacement entry or
+    // repeat a conflict that a later write resolved.
+    if (
+        task.conflictEntryId &&
+        (!record.conflict || record.entryId !== task.conflictEntryId)
+    )
+        return;
     const item =
         (await ctx.content?.get(record.collection, record.entryId)) ?? null; // 2
-    await reportEntry(
-        ctx,
-        task.articleId,
-        item,
-        record,
-        task.conflict ? CONFLICT_ERROR : undefined
-    );
+    await reportEntry(ctx, task.articleId, item, record);
 }
 
 const MAX_PUBLISH_ERROR_LENGTH = 1000;
@@ -1061,7 +1075,7 @@ export function buildReport(
  * Sends `PATCH /articles/{id}` when the state differs from the last report,
  * and after every refusal. `rejection` is the refusal reason of a publish
  * task, `null` to clear an earlier one, or `undefined` to keep it. Worst
- * case: 6 calls.
+ * case: 7 calls.
  */
 async function reportEntry(
     ctx: PluginContext,
@@ -1073,6 +1087,9 @@ async function reportEntry(
     const store = articles(ctx);
     const config = await readConfig(ctx); // 1
     const record = knownRecord ?? (await store.get(articleId)); // 2
+    // An ordinary report while a conflict lasts would clear the reason in
+    // Aranx, which clears it itself on a published or scheduled status.
+    if (rejection === undefined && record?.conflict) rejection = CONFLICT_ERROR;
     const publicUrl =
         item?.status === 'published' && record && ctx.content?.getPublicUrl
             ? await ctx.content.getPublicUrl(record.collection, record.entryId) // 3
@@ -1121,19 +1138,36 @@ async function reportEntry(
         if (error instanceof AranxApiError && error.status === 404) return;
         throw error;
     }
-    if (record)
-        await store.put(
-            articleId,
-            withActivity(
-                { ...record, reported: state },
-                {
-                    direction: 'out',
-                    kind: refused ? 'refused' : 'reported',
-                    status: state.status,
-                    error: refused ? state.publishError : null
-                }
-            )
-        ); // 5
+    if (!record) return;
+    // The PATCH can take seconds. Another task may have written a new entry
+    // version meanwhile, so merge the report into the current row instead of
+    // writing back the copy read before the PATCH. A lost race throws, and
+    // the retry reports again.
+    const row = await store.getVersioned(articleId); // 5
+    const latest = row?.record;
+    if (!latest || latest.entryId !== record.entryId) return;
+    const saved = await store.link(
+        articleId,
+        withActivity(
+            { ...latest, reported: state },
+            {
+                direction: 'out',
+                kind:
+                    rejection === CONFLICT_ERROR
+                        ? 'conflict'
+                        : refused
+                          ? 'refused'
+                          : 'reported',
+                status: state.status,
+                error: refused ? state.publishError : null
+            }
+        ),
+        row.revision
+    ); // 6
+    if (!saved)
+        throw new Error(
+            `The record of article ${articleId} changed during the report`
+        );
 }
 
 /** Aranx refused the API key: revoked, or replaced by another connection. */

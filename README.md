@@ -219,13 +219,18 @@ version. A save in EmDash advances the version, even for an unpublished
 draft. A mismatch stops the update or publish. **Recent sync activity**
 shows **Skipped**. A status change that advances the version also stops
 later writes. Scheduling does not advance the version, so the plugin also
-never publishes an entry that has a schedule in EmDash.
+skips updates and publication for an entry that has a schedule in EmDash.
 
 The plugin tells Aranx about a skipped content update, and about a skipped
 publish that Aranx asked for. It sends the reason in `publish_error`, and
 the Aranx article page shows it. The record keeps the skipped Aranx
-version as seen and marks the link as in conflict. A later publish request
-from Aranx gets the same reason until the plugin writes the entry again.
+version as seen and marks the link as in conflict. While the conflict
+lasts, the plugin publishes nothing for Aranx, and every status report
+carries the reason. The next Aranx write to the entry ends the conflict
+and clears the reason. A delayed conflict report is dropped if the link
+moved to another entry or the conflict ended. A status report merges into
+the current link with a conditional write, so it never restores an older
+entry version.
 
 Links made before 0.2.5 have no saved version. The plugin skips content
 updates and publication on those links, even if nobody edited the entry.

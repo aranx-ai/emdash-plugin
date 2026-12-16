@@ -135,16 +135,23 @@ describe('parseTask', () => {
         const ctx = { cron: { schedule } } as unknown as PluginContext;
         const base = { kind: 'report', articleId: 'article-1' } as const;
         await scheduleTask(ctx, { ...base, gone: false });
-        await scheduleTask(ctx, { ...base, gone: false, conflict: true });
+        await scheduleTask(ctx, {
+            ...base,
+            gone: false,
+            conflictEntryId: 'entry-1'
+        });
         expect(schedule.mock.calls.map((call) => (call as unknown[])[0])).toEqual([
             'report_article-1',
             'report_article-1_conflict'
         ]);
         expect(
             parseTask(
-                event('report_article-1_conflict', { ...base, conflict: true })
+                event('report_article-1_conflict', {
+                    ...base,
+                    conflictEntryId: 'entry-1'
+                })
             )
-        ).toEqual({ ...base, gone: false, conflict: true });
+        ).toEqual({ ...base, gone: false, conflictEntryId: 'entry-1' });
     });
 
     it('returns null for an unknown step kind', () => {

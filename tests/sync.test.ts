@@ -407,7 +407,7 @@ describe('article import', () => {
         expect(patches(current)).toHaveLength(1);
     });
 
-    it.each(['edit', 'legacy', 'publish'] as const)(
+    it.each(['edit', 'legacy', 'publish', 'schedule'] as const)(
         'keeps the EmDash revision on a conflict (%s)',
         async (scenario) => {
             const current = await setup();
@@ -432,6 +432,19 @@ describe('article import', () => {
                     collection: 'posts',
                     aranxUpdatedAt: article().updated_at
                 });
+            } else if (scenario === 'schedule') {
+                // Scheduling keeps the version, so only scheduledAt shows it.
+                await current.http.respond(
+                    `${API}/articles/${ARTICLE_ID}`,
+                    Response.json({ id: ARTICLE_ID })
+                );
+                const scheduled = await current.actions.content.schedule(
+                    'posts',
+                    entry.id,
+                    new Date(Date.now() + 86_400_000).toISOString()
+                );
+                expect(scheduled).toMatchObject({ success: true });
+                await drain(current);
             } else {
                 await current.actions.content.update('posts', entry.id, {
                     data: { title: 'Edited in EmDash' }
@@ -460,7 +473,7 @@ describe('article import', () => {
             const after = await current.inspect.storage.get('articles', ARTICLE_ID);
             // The conflict report sets the activity, with the reason.
             expect(after).toMatchObject({
-                activity: { kind: 'refused', error: CONFLICT_ERROR },
+                activity: { kind: 'conflict', error: CONFLICT_ERROR },
                 reported: { publishError: CONFLICT_ERROR }
             });
             if (scenario !== 'legacy') {

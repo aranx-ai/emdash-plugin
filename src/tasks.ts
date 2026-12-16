@@ -69,8 +69,12 @@ export type Task =
           kind: 'report';
           articleId: string;
           gone: boolean;
-          /** The plugin skipped an Aranx change to keep an editor's version. */
-          conflict?: boolean;
+          /**
+           * Set when the plugin skipped an Aranx change to keep this entry's
+           * EmDash version. The report is dropped if the link moved to
+           * another entry or the conflict ended.
+           */
+          conflictEntryId?: string;
       }
     | { kind: 'feed' }
     /** Trades the one-time code of an Aranx "Reconnect" for new keys. */
@@ -122,7 +126,7 @@ function taskName(task: Task): string {
         case 'report':
             // A content hook would replace a pending conflict report of the
             // same name and drop its reason.
-            return task.conflict
+            return task.conflictEntryId
                 ? `report_${namePart(task.articleId)}_conflict`
                 : `report_${namePart(task.articleId)}`;
         case 'terms':
@@ -207,7 +211,10 @@ export function parseTask(event: CronEvent): Task | null {
                 kind: 'report',
                 articleId,
                 gone: data.gone === true,
-                ...(data.conflict === true && { conflict: true })
+                ...(typeof data.conflictEntryId === 'string' &&
+                    data.conflictEntryId && {
+                        conflictEntryId: data.conflictEntryId
+                    })
             };
         default:
             return null;

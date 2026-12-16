@@ -10,7 +10,9 @@
   link has no saved version. This includes existing links from earlier
   releases. Check **Recent sync activity** for skipped changes. Aranx shows
   the reason on the article page for a skipped update and for a skipped
-  publish it asked for, until the plugin writes the entry again.
+  publish it asked for, until the plugin writes the entry again. A
+  recovered create links a same-title draft without write permission
+  unless its content matches the lost write.
 
 ## 0.2.4
 

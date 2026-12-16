@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginContext } from 'emdash/plugin';
-import { CONFLICT_ERROR, runPublishTask } from '../src/sync';
+import { CONFLICT_ERROR, runPublishTask, runReportTask } from '../src/sync';
 import type { ArticleRecord, ReportedState } from '../src/store';
 
 const API = 'https://api.aranx.com/api/v1/public';
@@ -198,6 +198,47 @@ describe('publish task', () => {
         expect(publish).not.toHaveBeenCalled();
         expect(fetch).toHaveBeenCalledOnce();
         expect(bodies()[0]).toMatchObject({ publish_error: CONFLICT_ERROR });
+    });
+
+    it('clears the conflict reason after a write resolves the conflict', async () => {
+        const { ctx, bodies, reported } = fakeContext(
+            'published',
+            storedRecord({ publishError: CONFLICT_ERROR })
+        );
+        vi.spyOn(ctx.content!, 'getVersioned').mockResolvedValue({
+            _rev: 'rev-1',
+            item: {
+                id: 'entry-1',
+                status: 'draft',
+                version: 1,
+                draftRevisionId: 'aranx'
+            }
+        } as never);
+
+        // A feed import: Aranx asked for nothing, so the entry stays a draft.
+        await runPublishTask(ctx, publishTask(null));
+
+        expect(bodies()).toEqual([{ status: 'draft', publish_error: null }]);
+        expect(reported()?.publishError).toBeNull();
+    });
+
+    it.each([
+        ['another entry', { conflict: true, entryId: 'entry-2' }],
+        ['a resolved conflict', { conflict: false, entryId: 'entry-1' }]
+    ])('drops a conflict report for %s', async (_case, link) => {
+        const { ctx, fetch } = fakeContext('published', {
+            ...storedRecord(null),
+            ...link
+        });
+
+        await runReportTask(ctx, {
+            kind: 'report',
+            articleId: ARTICLE_ID,
+            gone: false,
+            conflictEntryId: 'entry-1'
+        });
+
+        expect(fetch).not.toHaveBeenCalled();
     });
 
     it('reports a draft with the reason when a site policy refuses the publish', async () => {
