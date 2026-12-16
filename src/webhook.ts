@@ -184,6 +184,9 @@ export async function handleWebhook(
             kind: 'article',
             articleId: payload.articleId,
             requestedStatus: published ? payload.requestedStatus : null,
+            ...(published && payload.requestedStatus && {
+                requestedAt: Date.parse(payload.timestamp)
+            }),
             // Updates and deletes concern an article the site already has.
             ...(!published && { linked: true })
         }); // 5 or 6

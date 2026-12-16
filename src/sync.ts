@@ -28,6 +28,7 @@ import {
     type ArticleClaim,
     type ArticleRecord,
     type LockedLink,
+    type PublishRequest,
     type VersionedArticle,
     type ReportedState
 } from './store';
@@ -294,6 +295,10 @@ function sameEntry(a: ArticleRecord, b: Pick<ArticleRecord, 'entryId' | 'collect
     return a.entryId === b.entryId && a.collection === b.collection;
 }
 
+function latestRequest(current?: PublishRequest, incoming?: PublishRequest) {
+    return incoming && (!current || incoming.at >= current.at) ? incoming : current;
+}
+
 const MISSING_ENTRY = Symbol('missing entry');
 
 // Never release a successor's lock. Even a failed PATCH must save a
@@ -305,9 +310,9 @@ async function withLink<T>(
     run: (record: ArticleRecord) => Promise<T>
 ): Promise<T> {
     if (!store.conditional) {
-        const before = link.record.aranxUpdatedAt;
+        const { aranxUpdatedAt, request } = link.record;
         const result = await run(link.record);
-        if (link.record.aranxUpdatedAt !== before)
+        if (link.record.aranxUpdatedAt !== aranxUpdatedAt || link.record.request !== request)
             await store.link(articleId, link.record, link.guard);
         return result;
     }
@@ -337,10 +342,12 @@ async function withReport(
     const { record } = link;
     const before = { ...record };
     await run(record);
-    if (record.activity === before.activity && record.conflict === before.conflict)
-        return;
+    if (record.activity === before.activity && record.conflict === before.conflict &&
+        record.request === before.request) return;
     const latest = (await store.getVersioned(articleId))?.record;
     if (!latest || !sameEntry(latest, record)) return;
+    if (record.request !== before.request && latest.request?.at === before.request?.at &&
+        latest.request?.status === before.request?.status) latest.request = record.request;
     if (record.reported !== before.reported) latest.reported = record.reported;
     if (record.activity !== before.activity) {
         latest.activity = record.activity;
@@ -474,9 +481,12 @@ async function recoverClaim(
     article: AranxArticle,
     contentHash: string,
     slot: Extract<Slot, { kind: 'claim' }>,
-    requestedStatus: RequestedStatus | null
+    taxonomy: string,
+    incoming?: PublishRequest
 ): Promise<void> {
     const { claim, revision } = slot;
+    const request = latestRequest(claim.request, incoming);
+    const requestedStatus = request?.status ?? null;
     const fields = await readFields(ctx, claim.collection); // 1
     const orphan = await findClaimedEntry(ctx, claim, fields); // 2
     if (!orphan) {
@@ -499,6 +509,7 @@ async function recoverClaim(
         withActivity(
             {
                 entryId: orphan.id,
+                request,
                 // The plugin cannot prove that a same-title draft is the one
                 // it created, so a recovered link gets no write permission,
                 // like a link from before 0.2.5.
@@ -534,6 +545,8 @@ async function recoverClaim(
                   entryId: orphan.id,
                   collection: claim.collection,
                   categories: article.categories,
+                  updatedAt: article.updatedAt,
+                  taxonomy,
                   requestedStatus
               }
             : {
@@ -703,8 +716,10 @@ export async function runArticleTask(
     ctx: PluginContext,
     articleId: string,
     requestedStatus: RequestedStatus | null,
-    linked = false
+    linked = false,
+    requestedAt = Date.now()
 ): Promise<void> {
+    const incoming = requestedStatus ? { status: requestedStatus, at: requestedAt } : undefined;
     const config = await readConfig(ctx); // 1
     const article = await getArticle(ctx, apiConfig(config), articleId); // 2
     const store = articles(ctx);
@@ -725,6 +740,7 @@ export async function runArticleTask(
         articleId,
         {
             at: new Date().toISOString(),
+            request: incoming,
             collection: config.collection,
             title: article.title,
             updatedAt: article.updatedAt,
@@ -741,12 +757,14 @@ export async function runArticleTask(
             article,
             contentHash,
             slot,
-            requestedStatus
-        ); // up to 10
+            config.taxonomy,
+            incoming
+        ); // up to 9
         return;
     }
     const save = () =>
-        saveArticle(ctx, article, requestedStatus, slot, {
+        saveArticle(ctx, article, incoming, slot, {
+            taxonomy: config.taxonomy,
             contentHash,
             featured,
             collection: config.collection,
@@ -771,9 +789,10 @@ export async function runArticleTask(
 async function saveArticle(
     ctx: PluginContext,
     article: AranxArticle,
-    requestedStatus: RequestedStatus | null,
+    incoming: PublishRequest | undefined,
     slot: Exclude<Slot, { kind: 'claim' }>,
     options: {
+        taxonomy: string;
         contentHash: string;
         featured: AranxImage | null;
         collection: string;
@@ -782,6 +801,8 @@ async function saveArticle(
 ): Promise<{ record: ArticleRecord; task: Task } | typeof MISSING_ENTRY | undefined> {
     const { contentHash, featured, uploadFits } = options;
     const record = slot.kind === 'linked' ? slot.record : null;
+    const request = latestRequest(record?.request, incoming);
+    const requestedStatus = request?.status ?? null;
     const articleId = article.id;
     const writer = ctx.content;
     if (!writer?.create || !writer.update)
@@ -794,7 +815,8 @@ async function saveArticle(
     ) {
         // The fetch predates the lock. A newer import may have finished
         // since then. Keep a repeated publish request without reverting it.
-        if (requestedStatus) {
+        if (incoming && request === incoming) {
+            record.request = request;
             await scheduleTask(ctx, {
                 kind: 'publish',
                 articleId,
@@ -823,6 +845,8 @@ async function saveArticle(
                 entryId: record.entryId,
                 collection: record.collection,
                 categories: article.categories,
+                taxonomy: options.taxonomy,
+                updatedAt: article.updatedAt,
                 requestedStatus,
                 termsOnly: true
             }); // up to 6
@@ -840,6 +864,7 @@ async function saveArticle(
                 ? await writer.getVersioned(record.collection, record.entryId)
                 : null; // up to 7
         Object.assign(record, {
+            request,
             aranxUpdatedAt: article.updatedAt,
             contentHash,
             categoryIds,
@@ -908,6 +933,7 @@ async function saveArticle(
                 aranxUpdatedAt: article.updatedAt,
                 contentHash
             }); // 8
+            if (request) record.request = { ...request, status: null };
             return;
         }
         try {
@@ -933,6 +959,7 @@ async function saveArticle(
         {
             entryId,
             entryVersion,
+            request,
             collection,
             aranxUpdatedAt: article.updatedAt,
             categoryIds,
@@ -959,7 +986,10 @@ async function saveArticle(
     return {
         record: next,
         task: categoriesChanged
-            ? { ...target, kind: 'terms', categories: article.categories }
+            ? {
+                  ...target, kind: 'terms', categories: article.categories,
+                  taxonomy: options.taxonomy, updatedAt: article.updatedAt
+              }
             : { ...target, kind: 'publish' }
     };
 }
@@ -967,12 +997,28 @@ async function saveArticle(
 /**
  * Step 2. Assigns EmDash terms for the Aranx categories and removes terms
  * that came from Aranx but are no longer assigned. Terms that an editor
- * added stay. Worst case: 9 calls.
+ * added stay. Worst case: 10 calls.
  */
 export async function runTermsTask(
     ctx: PluginContext,
     task: Extract<Task, { kind: 'terms' }>
 ): Promise<void> {
+    const row = await articles(ctx).getVersioned(task.articleId); // 1
+    const record = row?.record;
+    if (!record || !sameEntry(record, task)) return;
+    if (row.lock && !isStaleClaim(row.lock, Date.now(), LOCK_STALE_MS))
+        throw busy(task.articleId);
+    if (!sameIds(record.categoryIds, task.categories.map(({ id }) => id))) return;
+    const requestedStatus = record.request ? record.request.status : task.requestedStatus;
+    // A pre-upgrade task needs a settings read. Give a two-term create its
+    // own tick under the new name so both membership writes still fit.
+    const taxonomy = task.taxonomy ?? await readTaxonomy(ctx);
+    if (!task.taxonomy && task.categories.length > 1) {
+        await scheduleTask(ctx, {
+            ...task, taxonomy, updatedAt: record.aranxUpdatedAt || new Date().toISOString()
+        });
+        return;
+    }
     const taxonomies = ctx.taxonomies;
     try {
         if (
@@ -982,7 +1028,6 @@ export async function runTermsTask(
         ) {
             throw new Error('The taxonomies:write capability is not granted');
         }
-        const taxonomy = await readTaxonomy(ctx); // 1
         const map = await readCategoryTerms(ctx); // 2
         const missing = task.categories.filter((category) => !map[category.id]);
         let changed = false;
@@ -1048,13 +1093,13 @@ export async function runTermsTask(
             articleId: task.articleId
         });
     }
-    if (task.termsOnly && !task.requestedStatus) return;
+    if (task.termsOnly && !requestedStatus) return;
     await scheduleTask(ctx, {
         kind: 'publish',
         articleId: task.articleId,
         entryId: task.entryId,
         collection: task.collection,
-        requestedStatus: task.requestedStatus
+        requestedStatus
     }); // 10
 }
 
@@ -1072,9 +1117,15 @@ export async function runPublishTask(
     const row = await store.getVersioned(task.articleId);
     if (!row?.record) return;
     const link = await lockRow(store, task.articleId, row);
-    await withReport(store, task.articleId, link, () =>
-        publishEntry(ctx, task, link)
-    );
+    await withReport(store, task.articleId, link, async (record) => {
+        if (!sameEntry(record, task)) return;
+        // A feed step can replace a queued publish, or an old step can run
+        // after a newer draft. Only pre-upgrade links rely on task data.
+        const { request } = record;
+        const requestedStatus = request ? request.status : task.requestedStatus;
+        await publishEntry(ctx, { ...task, requestedStatus }, link);
+        if (request?.status) record.request = { ...request, status: null };
+    });
 }
 
 async function publishEntry(
@@ -1083,7 +1134,6 @@ async function publishEntry(
     link: LockedLink & { guard: string }
 ): Promise<void> {
     const { record } = link;
-    if (!sameEntry(record, task)) return;
     const publisher = ctx.content;
     if (!publisher?.getVersioned || !publisher.publish)
         throw new Error('The content:publish capability is not granted');

@@ -24,7 +24,9 @@ import type { AranxCategory } from './aranx-api';
  * pending task with the same name and cannot read it back, so the names stay
  * apart: a feed import must not replace a publish request. The tasks can run
  * at the same time. The claim or lock in the `articles` row lets only
- * one task create, update or publish the entry at a time.
+ * one task create, update or publish the entry at a time. Later steps
+ * read the latest explicit request from the link, even when a feed
+ * import replaces the queued publish step.
  */
 
 export type RequestedStatus = 'published' | 'draft';
@@ -38,6 +40,8 @@ export type Task =
           kind: 'article';
           articleId: string;
           requestedStatus: RequestedStatus | null;
+          /** Signed webhook time. Retries keep the original request order. */
+          requestedAt?: number;
           /**
            * The scheduler expects a link, so try to lock and read it in
            * one call. Otherwise try to claim a new article first. A wrong
@@ -51,6 +55,9 @@ export type Task =
           entryId: string;
           collection: string;
           categories: AranxCategory[];
+          /** Older tasks read the taxonomy from settings. */
+          taxonomy?: string;
+          updatedAt?: string;
           requestedStatus: RequestedStatus | null;
           /**
            * The entry content did not change. Without a request from Aranx,
@@ -130,6 +137,10 @@ function taskName(task: Task): string {
                 ? `report_${namePart(task.articleId)}_conflict`
                 : `report_${namePart(task.articleId)}`;
         case 'terms':
+            // A late schedule for A must not replace the queued categories for B.
+            return task.updatedAt
+                ? `terms_${namePart(task.articleId)}_${Date.parse(task.updatedAt).toString(36)}`
+                : `terms_${namePart(task.articleId)}`;
         case 'publish':
             return `${task.kind}_${namePart(task.articleId)}`;
         case 'rotate':
@@ -182,6 +193,7 @@ export function parseTask(event: CronEvent): Task | null {
                 kind: 'article',
                 articleId,
                 requestedStatus,
+                ...(typeof data.requestedAt === 'number' && { requestedAt: data.requestedAt }),
                 ...(data.linked === true && { linked: true })
             };
         case 'terms':
@@ -192,6 +204,8 @@ export function parseTask(event: CronEvent): Task | null {
                       entryId,
                       collection,
                       categories: categories(data.categories),
+                      ...(typeof data.taxonomy === 'string' && { taxonomy: data.taxonomy }),
+                      ...(typeof data.updatedAt === 'string' && { updatedAt: data.updatedAt }),
                       requestedStatus,
                       ...(data.termsOnly === true && { termsOnly: true })
                   }

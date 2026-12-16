@@ -60,7 +60,8 @@ async function runTask(ctx: PluginContext, task: Task): Promise<void> {
                 ctx,
                 task.articleId,
                 task.requestedStatus,
-                task.linked
+                task.linked,
+                task.requestedAt
             );
         case 'terms':
             return runTermsTask(ctx, task);

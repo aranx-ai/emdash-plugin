@@ -259,7 +259,9 @@ as failed. One article can also have up to three `article` tasks:
 `article_<id>` from the feed and from update and delete events, and
 `article_<id>_draft` or `article_<id>_published` from a publish event. They
 keep separate names because EmDash replaces the data of a pending task with
-the same name, and a feed task must not replace a publish request.
+the same name. The link keeps the latest explicit request by webhook time
+until the publish step handles it. Feed imports preserve that request.
+A category task ignores assignments that no longer match the link.
 
 On hosts with conditional storage, imports, publishes and status reports
 take turns on the same article. Each task locks the link before reading

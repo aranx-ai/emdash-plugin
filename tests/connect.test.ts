@@ -870,6 +870,9 @@ describe('category task', () => {
             kv: { credentials: NEW, categoryTerms: { 'category-1': 'term-1' } }
         });
         const assigned: unknown[][] = [];
+        Object.assign(fake.ctx.storage.articles, {
+            get: async () => ({ entryId: 'entry-1', collection: 'posts', categoryIds: ['category-1'] })
+        });
         Object.assign(fake.ctx, {
             taxonomies: {
                 getTerms: async () => [],

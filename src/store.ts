@@ -1,4 +1,5 @@
 import type { PluginContext } from 'emdash/plugin';
+import type { RequestedStatus } from './tasks';
 
 /**
  * Plugin state. The `articles` storage collection links each Aranx article
@@ -29,7 +30,22 @@ export interface Activity {
     error: string | null;
 }
 
+export interface PublishRequest {
+    at: number;
+    /** Null once handled. Keep the time to reject older retries. */
+    status: RequestedStatus | null;
+}
+
+function readRequest(value: unknown): PublishRequest | undefined {
+    if (!isRecord(value) || typeof value.at !== 'number') return;
+    return {
+        at: value.at,
+        status: value.status === 'published' || value.status === 'draft' ? value.status : null
+    };
+}
+
 export interface ArticleRecord {
+    request?: PublishRequest;
     entryId: string;
     collection: string;
     aranxUpdatedAt: string;
@@ -143,6 +159,7 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
     )
         return null;
     return {
+        request: readRequest(value.request),
         entryId: value.entryId,
         collection: value.collection,
         entryVersion:
@@ -178,6 +195,7 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
  * link. The next run looks for that entry before it creates one.
  */
 export interface ArticleClaim {
+    request?: PublishRequest;
     /** The recovery search starts at the original claim time. */
     at: string;
     recovery?: { at: string; creatorRevision: string | null };
@@ -200,6 +218,7 @@ export function toArticleClaim(value: unknown): ArticleClaim | null {
     )
         return null;
     return {
+        request: readRequest(claim.request),
         at: claim.at,
         ...(isRecord(claim.recovery) && typeof claim.recovery.at === 'string' && {
             recovery: {

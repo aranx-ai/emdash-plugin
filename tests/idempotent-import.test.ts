@@ -440,6 +440,10 @@ async function tick(world: World, name: string, control: Control = {}) {
     }
 }
 
+function termsName(world: World) {
+    return [...world.scheduled.keys()].find((name) => name.startsWith('terms_'))!;
+}
+
 async function drain(world: World, control: Control = {}) {
     for (let i = 0; world.scheduled.size && i < 20; i++) {
         await tick(world, [...world.scheduled.keys()][0]!, control);
@@ -521,7 +525,7 @@ describe('one entry per Aranx article', () => {
         expect(row(world)).toMatchObject({ entryId: 'entry-1' });
         // The retry does not upload the featured image again.
         expect(world.uploads).toHaveLength(1);
-        expect(world.scheduled.get(`terms_${ARTICLE_ID}`)).toMatchObject({
+        expect(world.scheduled.get(termsName(world))).toMatchObject({
             entryId: 'entry-1',
             requestedStatus: 'draft'
         });
@@ -578,7 +582,7 @@ describe('one entry per Aranx article', () => {
 
         expect(world.entries).toHaveLength(1);
         expect(row(world)).toMatchObject({ entryId: 'entry-1' });
-        expect(world.scheduled.get(`terms_${ARTICLE_ID}`)).toMatchObject({
+        expect(world.scheduled.get(termsName(world))).toMatchObject({
             requestedStatus: 'draft'
         });
     });
@@ -667,7 +671,7 @@ describe('one entry per Aranx article', () => {
 
         expect(world.entries).toHaveLength(1);
         expect(row(world)).toMatchObject({ entryId: 'entry-1' });
-        expect(world.scheduled.get(`terms_${ARTICLE_ID}`)).toMatchObject({
+        expect(world.scheduled.get(termsName(world))).toMatchObject({
             requestedStatus: 'published'
         });
     });
@@ -735,11 +739,104 @@ describe('one entry per Aranx article', () => {
         await nextChange(world, 3);
     });
 
+    it.each([false, true])(
+        'drains a blocked publish after a feed import changes categories %s',
+        async (categoriesChanged) => {
+            const world = createWorld();
+            world.article = article({ categories: [] });
+            await run(world, 'published');
+            world.article = article({
+                title: 'Feed edit', updated_at: '2026-12-04T08:00:00Z',
+                ...(!categoriesChanged && { categories: [] })
+            });
+            const hold = gate();
+            const feed = run(world, null, { pauseAfter: { call: 'content.update', ...hold } });
+            await hold.paused;
+            await expect(tick(world, `publish_${ARTICLE_ID}`))
+                .rejects.toMatchObject({ name: 'ImportRetryError' });
+            hold.open();
+            await feed;
+            if (categoriesChanged) await tick(world, termsName(world));
+            await drain(world);
+            expect(live(world)[0]).toMatchObject({
+                status: 'published', version: 3, data: { title: 'Feed edit' }
+            });
+        }
+    );
+
+    it.each(['draft', 'published'] as const)(
+        'honors the latest explicit %s when article retries run in reverse order',
+        async (latest) => {
+            const world = createWorld();
+            world.article = article({ categories: [] });
+            for (const [name, status, requestedAt] of [
+                ['new', latest, T0 + SECOND],
+                ['old', latest === 'draft' ? 'published' : 'draft', T0]
+            ] as const) {
+                world.scheduled.set(name, {
+                    kind: 'article', articleId: ARTICLE_ID, requestedStatus: status, requestedAt
+                });
+            }
+            await drain(world);
+            expect(live(world)[0]?.status).toBe(latest);
+        }
+    );
+
+    it.each(['first', 'last'])(
+        'ignores stale terms and publish data when the old terms run %s',
+        async (order) => {
+            const world = createWorld();
+            await run(world, 'published');
+            const name = termsName(world);
+            const old = world.scheduled.get(name)!;
+            at(SECOND);
+            world.article = article({
+                title: 'Keep in draft', updated_at: '2026-12-04T08:00:00Z',
+                categories: [{ id: '8', name: 'News', slug: 'news' }]
+            });
+            await run(world, 'draft');
+            if (order === 'last') {
+                world.scheduled.delete(name);
+                world.scheduled.set(name, old);
+            }
+            await drain(world);
+            expect([...world.terms]).toEqual(['news']);
+            expect(row(world)?.categoryIds).toEqual(['8']);
+            world.scheduled.set('late-publish', publishTask);
+            await drain(world);
+            expect(live(world)[0]?.status).toBe('draft');
+        }
+    );
+
+    it('does not retry a refused publish on a later feed edit', async () => {
+        const world = createWorld();
+        await run(world, 'published');
+        world.entries[0]!.scheduledAt = '2026-12-08T00:00:00Z';
+        await drain(world);
+        delete world.entries[0]!.scheduledAt;
+        await nextChange(world, 2);
+        await drain(world);
+        expect(live(world)[0]?.status).toBe('draft');
+    });
+
+    it('keeps an explicit publish through a feed-only category change', async () => {
+        const world = createWorld();
+        await run(world, 'published');
+        world.article = article({
+            updated_at: '2026-12-04T08:00:00Z',
+            categories: [{ id: '8', name: 'News', slug: 'news' }]
+        });
+        await run(world, null);
+        await drain(world);
+        expect(live(world)[0]?.status).toBe('published');
+        expect([...world.terms]).toEqual(['news']);
+    });
+
     it.each(['content.getVersioned', 'content.publish'])(
         'waits for publish paused after %s before importing',
         async (call) => {
             const world = createWorld();
-            await run(world, 'draft');
+            await run(world, 'published');
             const hold = gate();
             const first = runPublishTask(makeContext(world, {
                 pauseAfter: { call, ...hold }, kvCredentials: true
@@ -764,7 +861,7 @@ describe('one entry per Aranx article', () => {
         'delays publish and reports during an import paused after %s',
         async (call) => {
             const world = createWorld();
-            await run(world, 'draft');
+            await run(world, 'published');
             world.article = article({
                 ...(call === 'cron.schedule' ? { categories: [] } : { title: 'Body' }),
                 updated_at: '2026-12-04T08:00:00.000Z'
@@ -1087,7 +1184,7 @@ describe('one entry per Aranx article', () => {
 
     it('saves the publish version before a failed report and unlocks for retry', async () => {
         const world = createWorld();
-        await run(world, 'draft');
+        await run(world, 'published');
         const ctx = makeContext(world, { kvCredentials: true });
         vi.spyOn(ctx.http!, 'fetch').mockRejectedValueOnce(new Error('offline'));
         await expect(runPublishTask(ctx, publishTask)).rejects.toThrow();
@@ -1188,7 +1285,7 @@ describe('task failure log', () => {
         await run(world, 'published');
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         const calls: string[] = [];
-        await tick(world, `terms_${ARTICLE_ID}`, { calls, failAt: 'removeEntryTerms' });
+        await tick(world, termsName(world), { calls, failAt: 'removeEntryTerms' });
         expect(calls).toContain('removeEntryTerms');
         expect(warn).toHaveBeenCalledOnce();
         expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');

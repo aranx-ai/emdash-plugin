@@ -8,6 +8,9 @@
   at once. The plugin then mistook its own writes for an editor's changes
   and skipped later updates. On hosts with conditional storage, tasks for
   the same article now take turns. A lock expires after five minutes.
+- A feed import could replace a queued publish request. The plugin now
+  keeps the latest explicit request through category assignment and
+  publication. Older tasks cannot undo a newer draft request.
 
 ## 0.2.5
 
