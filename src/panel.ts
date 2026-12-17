@@ -27,7 +27,7 @@ export async function handleEditorPanel(
     if (!found) {
         return {
             blocks: [
-                { type: 'context', text: 'This entry did not come from Aranx.' }
+                { type: 'context', text: 'This entry has no Aranx link.' }
             ]
         };
     }

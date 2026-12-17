@@ -230,7 +230,7 @@ describe('editor panel', () => {
         ]);
     }));
 
-    it('says when the entry did not come from Aranx', withHost(async (current) => {
+    it('says when the entry has no Aranx link', withHost(async (current) => {
         await setup(current);
         const created = await current.actions.content.create('posts', {
             data: { title: 'Written by an editor' }
@@ -245,7 +245,7 @@ describe('editor panel', () => {
             )
         );
         expect(blocks).toEqual([
-            { type: 'context', text: 'This entry did not come from Aranx.' }
+            { type: 'context', text: 'This entry has no Aranx link.' }
         ]);
     }));
 

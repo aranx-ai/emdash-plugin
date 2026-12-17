@@ -182,7 +182,8 @@ author or actor argument, and EmDash 1.8 still has none.
 
 So the entry editor has an **Aranx** panel. It lists the last 10 imports
 and updates that the plugin made to the entry, newest first, with the time
-of each. An entry that did not come from Aranx says so. The panel opens for
+of each. An entry without an Aranx link says so. An entry that Aranx
+deleted and an editor restored has no link either. The panel opens for
 every user who can edit the entry. It needs EmDash 1.1 or later. Earlier
 versions ignore it.
 
@@ -361,6 +362,10 @@ Aranx repository has one for the Clem Around The Corner move:
   time format, while the revision history shows clock times.
 - The first publish of an entry that the plugin created writes a starting
   revision without an author. The panel lists the import, not this publish.
+- The panel can miss an update after a race. When another run or a report
+  changes the link between the entry write and the link write, the plugin
+  repairs the link only if the repair fits the sandbox call limit, so the
+  update can drop out of the list. The entry and its revisions are correct.
 - Some features of the WordPress plugin need Aranx endpoints that the
   plugin API does not have: revoking the key on **Disconnect**, the hourly
   heartbeat that Aranx shows as "last seen", and key rotation without an
