@@ -29,6 +29,20 @@ export interface Activity {
     error: string | null;
 }
 
+/**
+ * A change that the plugin made to the entry. EmDash saves it as a revision
+ * without an author, so the revision history shows "Unknown author". The
+ * Aranx panel in the entry editor lists these changes.
+ */
+export interface EntryWrite {
+    kind: 'imported' | 'updated';
+    /** ISO time, taken just after the write. */
+    at: string;
+}
+
+/** The writes that a record keeps, newest first. */
+export const MAX_ENTRY_WRITES = 10;
+
 export interface ArticleRecord {
     entryId: string;
     collection: string;
@@ -58,6 +72,8 @@ export interface ArticleRecord {
     activity: Activity | null;
     /** ISO time of `activity`. Indexed, so the admin page sorts by it. */
     activityAt: string | null;
+    /** The last writes to the entry, newest first. */
+    writes: EntryWrite[];
 }
 
 export interface FeedState {
@@ -125,6 +141,33 @@ function toActivity(value: unknown): Activity | null {
     };
 }
 
+function isWriteKind(kind: unknown): kind is EntryWrite['kind'] {
+    return kind === 'imported' || kind === 'updated';
+}
+
+/**
+ * Older records have no `writes`. Their last write is the last activity
+ * when that activity came from Aranx.
+ */
+function toWrites(
+    value: unknown,
+    activity: Activity | null,
+    activityAt: string | null
+): EntryWrite[] {
+    if (!Array.isArray(value)) {
+        return activity && activityAt && isWriteKind(activity.kind)
+            ? [{ kind: activity.kind, at: activityAt }]
+            : [];
+    }
+    return value
+        .flatMap((item) =>
+            isRecord(item) && isWriteKind(item.kind) && typeof item.at === 'string'
+                ? [{ kind: item.kind, at: item.at }]
+                : []
+        )
+        .slice(0, MAX_ENTRY_WRITES);
+}
+
 function toReported(value: unknown): ReportedState | null {
     if (!isRecord(value) || typeof value.status !== 'string') return null;
     return {
@@ -142,6 +185,8 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
         typeof value.collection !== 'string'
     )
         return null;
+    const activity = toActivity(value.activity);
+    const activityAt = stringOrNull(value.activityAt);
     return {
         entryId: value.entryId,
         collection: value.collection,
@@ -166,8 +211,16 @@ export function toArticleRecord(value: unknown): ArticleRecord | null {
         adopted: value.adopted === true,
         conflict: value.conflict === true,
         title: stringOrNull(value.title),
-        activity: toActivity(value.activity),
-        activityAt: stringOrNull(value.activityAt)
+        activity,
+        activityAt,
+        // Recovery also records an import, but it cannot prove authorship.
+        writes: toWrites(
+            value.writes,
+            activity?.kind === 'imported' && value.entryVersion == null
+                ? null
+                : activity,
+            activityAt
+        )
     };
 }
 
@@ -215,12 +268,26 @@ export interface VersionedArticle {
     revision: string;
 }
 
-/** The record with its new activity, stamped now. */
+/**
+ * The record with its new activity, stamped now. An import or an update
+ * also goes on `writes`.
+ */
 export function withActivity(
     record: ArticleRecord,
     activity: Activity
 ): ArticleRecord {
-    return { ...record, activity, activityAt: new Date().toISOString() };
+    const at = new Date().toISOString();
+    return {
+        ...record,
+        activity,
+        activityAt: at,
+        writes: isWriteKind(activity.kind) && record.entryVersion !== null
+            ? [{ kind: activity.kind, at }, ...record.writes].slice(
+                  0,
+                  MAX_ENTRY_WRITES
+              )
+            : record.writes
+    };
 }
 
 export function articles(ctx: PluginContext) {
@@ -297,10 +364,11 @@ export function articles(ctx: PluginContext) {
             return found;
         },
         async findByEntry(
+            collectionSlug: string,
             entryId: string
         ): Promise<{ articleId: string; record: ArticleRecord } | null> {
             const page = await collection.query({
-                where: { entryId },
+                where: { collection: collectionSlug, entryId },
                 limit: 1
             });
             const item = page.items[0];

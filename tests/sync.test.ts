@@ -470,6 +470,7 @@ describe('article import', () => {
             const after = await current.inspect.storage.get('articles', ARTICLE_ID);
             // The conflict report sets the activity, with the reason.
             expect(after).toMatchObject({
+                writes: scenario === 'legacy' ? [] : [{ kind: 'imported' }],
                 activity: { kind: 'conflict', error: CONFLICT_ERROR },
                 reported: { publishError: CONFLICT_ERROR }
             });
@@ -706,7 +707,7 @@ describe('one entry per article', () => {
         expect(entries.map((entry) => entry.id)).toEqual([orphan.id]);
         expect(
             await current.inspect.storage.get('articles', ARTICLE_ID)
-        ).toMatchObject({ entryId: orphan.id, categoryIds: ['7'] });
+        ).toMatchObject({ entryId: orphan.id, categoryIds: ['7'], writes: [] });
         const terms = await current.inspect.content.terms(
             'posts',
             orphan.id,

@@ -20,6 +20,7 @@ import {
 } from './portable-text';
 import {
     articles,
+    MAX_ENTRY_WRITES,
     readCategoryTerms,
     readFeedState,
     writeCategoryTerms,
@@ -403,7 +404,8 @@ async function recoverClaim(
                 conflict: false,
                 title: claim.title,
                 activity: null,
-                activityAt: null
+                activityAt: null,
+                writes: []
             },
             { direction: 'in', kind: 'imported', status: null, error: null }
         ),
@@ -470,7 +472,11 @@ async function dropLostEntry(
         ) {
             await store.link(
                 articleId,
-                { ...linked, entryVersion: created.entryVersion },
+                {
+                    ...linked,
+                    entryVersion: created.entryVersion,
+                    writes: created.writes
+                },
                 row!.revision
             ); // 2
         }
@@ -818,7 +824,8 @@ export async function runArticleTask(
             conflict: false,
             title: article.title,
             activity: null,
-            activityAt: null
+            activityAt: null,
+            writes: record?.writes ?? []
         },
         {
             direction: 'in',
@@ -846,6 +853,7 @@ export async function runArticleTask(
         if (
             !row ||
             !latest ||
+            latest.collection !== collection ||
             latest.entryId !== entryId ||
             entryVersion === null ||
             latest.entryVersion !== entryVersion ||
@@ -854,7 +862,12 @@ export async function runArticleTask(
                 {
                     ...next,
                     entryVersion: entryVersion + 1,
-                    reported: latest.reported
+                    reported: latest.reported,
+                    // Only the first write is ours. Link order can differ
+                    // from the order of the entry writes.
+                    writes: [next.writes[0]!, ...latest.writes]
+                        .sort((a, b) => b.at.localeCompare(a.at))
+                        .slice(0, MAX_ENTRY_WRITES)
                 },
                 row.revision
             )) // 10
