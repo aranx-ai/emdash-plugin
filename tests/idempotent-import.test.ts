@@ -543,13 +543,23 @@ describe('one entry per Aranx article', () => {
             pauseBefore: { call: 'content.update', until: hold.until }
         });
         await settle();
+        at(SECOND);
         await run(world, null);
         expect(row(world)).toMatchObject({ entryVersion: 2 });
 
+        at(2 * SECOND);
         hold.open();
         await first;
 
-        expect(row(world)).toMatchObject({ entryVersion: 3, conflict: false });
+        expect(row(world)).toMatchObject({
+            entryVersion: 3,
+            conflict: false,
+            writes: [
+                { kind: 'updated', at: new Date(T0 + 2 * SECOND).toISOString() },
+                { kind: 'updated', at: new Date(T0 + SECOND).toISOString() },
+                { kind: 'imported', at: new Date(T0).toISOString() }
+            ]
+        });
         expect(world.entries[0]).toMatchObject({ version: 3 });
     });
 

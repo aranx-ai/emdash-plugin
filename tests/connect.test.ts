@@ -1,8 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-    createPluginRuntimeTestHost,
-    type PluginRuntimeTestHost
-} from '@emdash-cms/plugin-test';
+import { describe, expect, it } from 'vitest';
+import { useRuntimeHost } from './runtime-host';
 import type { PluginContext } from 'emdash/plugin';
 import {
     ARANX_APPROVE_URL,
@@ -936,15 +933,9 @@ describe('manual setup', () => {
 });
 
 describe('in the EmDash runtime', () => {
-    let host: PluginRuntimeTestHost | undefined;
+    const withHost = useRuntimeHost(SITE);
 
-    afterEach(async () => {
-        await host?.dispose();
-        host = undefined;
-    });
-
-    it('connects from the admin button through the public callback route', async () => {
-        host = await createPluginRuntimeTestHost({ site: { url: SITE } });
+    it('connects from the admin button through the public callback route', withHost(async (host) => {
         await host.actions.plugin.activate();
 
         // The page EmDash renders after the click: validated Block Kit.
@@ -997,5 +988,5 @@ describe('in the EmDash runtime', () => {
                 'stored without encryption'
             );
         }
-    });
+    }));
 });

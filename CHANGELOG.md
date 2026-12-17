@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.6
+
+### Added
+
+- The entry editor has an **Aranx** panel that lists the plugin's last 10
+  imports and updates of the entry, with their times. EmDash records no
+  author for a sandboxed plugin's writes, so the revision history shows
+  them as "Unknown author", and editors could not tell who changed an
+  entry. No new capability.
+
 ## 0.2.5
 
 ### Fixed
